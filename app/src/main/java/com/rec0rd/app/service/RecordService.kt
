@@ -1,56 +1,67 @@
 package com.rec0rd.app.service
 
+import android.Manifest
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Service
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.MediaRecorder
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import android.os.IBinder
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import com.rec0rd.app.engine.audio.AudioMode
+import com.rec0rd.app.engine.video.ScreenAvEncoder
+import com.rec0rd.app.overlay.FacecamOverlayManager
+import com.rec0rd.app.overlay.FloatingOverlayManager
 import com.rec0rd.app.ui.home.MainActivity
 import java.io.FileDescriptor
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class RecordService : Service() {
+class RecordService : LifecycleService() {
 
     private var mediaProjection: MediaProjection? = null
-    private var virtualDisplay: VirtualDisplay? = null
-    private var mediaRecorder: MediaRecorder? = null
+    private var avEncoder: ScreenAvEncoder? = null
     private var videoUri: Uri? = null
+    private var overlayManager: FloatingOverlayManager? = null
+    private var facecamManager: FacecamOverlayManager? = null
 
     companion object {
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
         const val EXTRA_RESULT_CODE = "EXTRA_RESULT_CODE"
         const val EXTRA_DATA = "EXTRA_DATA"
+        const val EXTRA_AUDIO_MODE = "EXTRA_AUDIO_MODE"
+        const val EXTRA_ENABLE_FACECAM = "EXTRA_ENABLE_FACECAM"
         const val CHANNEL_ID = "rec0rd_channel"
         const val NOTIFICATION_ID = 1001
         var isRecording = false
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val audioModeName = intent.getStringExtra(EXTRA_AUDIO_MODE) ?: AudioMode.INTERNAL_AND_MIC.name
+                val audioMode = AudioMode.valueOf(audioModeName)
+                val enableFacecam = intent.getBooleanExtra(EXTRA_ENABLE_FACECAM, false)
+
                 val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
                 } else {
@@ -59,8 +70,8 @@ class RecordService : Service() {
                 }
 
                 if (resultCode == Activity.RESULT_OK && data != null) {
-                    startForeground(NOTIFICATION_ID, createNotification())
-                    startRecording(resultCode, data)
+                    startAsForeground()
+                    startRecording(resultCode, data, audioMode, enableFacecam)
                 }
             }
             ACTION_STOP -> {
@@ -71,7 +82,21 @@ class RecordService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startRecording(resultCode: Int, data: Intent) {
+    private fun startAsForeground() {
+        val notification = createNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            var serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                serviceTypes = serviceTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+            startForeground(NOTIFICATION_ID, notification, serviceTypes)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startRecording(resultCode: Int, data: Intent, audioMode: AudioMode, enableFacecam: Boolean) {
         val windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -83,28 +108,11 @@ class RecordService : Service() {
 
         val fileDescriptor = createVideoFileDescriptor() ?: return
 
-        mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            MediaRecorder(this)
-        } else {
-            @Suppress("DEPRECATION")
-            MediaRecorder()
-        }.apply {
-            setAudioSource(MediaRecorder.AudioSource.MIC)
-            setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            setOutputFile(fileDescriptor)
-            setVideoSize(width, height)
-            setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setVideoEncodingBitRate(12 * 1000 * 1000)
-            setVideoFrameRate(60)
-            prepare()
-        }
-
         val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+        val projection = projectionManager.getMediaProjection(resultCode, data) ?: return
+        mediaProjection = projection
 
-        mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+        projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 super.onStop()
                 stopRecording()
@@ -112,19 +120,51 @@ class RecordService : Service() {
             }
         }, null)
 
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "rec0rd_display",
-            width,
-            height,
-            density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            mediaRecorder?.surface,
-            null,
-            null
-        )
+        avEncoder = ScreenAvEncoder(
+            width = width,
+            height = height,
+            density = density,
+            fps = 60,
+            bitrate = 12 * 1000 * 1000,
+            audioMode = audioMode,
+            outputFd = fileDescriptor,
+            mediaProjection = projection
+        ).also { it.start() }
 
-        mediaRecorder?.start()
         isRecording = true
+
+        if (Settings.canDrawOverlays(this)) {
+            val hasCameraPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            facecamManager = FacecamOverlayManager(this, this)
+
+            val shouldShowCam = enableFacecam && hasCameraPerm
+            if (shouldShowCam) {
+                facecamManager?.show()
+            }
+
+            overlayManager = FloatingOverlayManager(
+                context = this,
+                onToggleFacecam = {
+                    val manager = facecamManager ?: return@FloatingOverlayManager false
+                    if (manager.isShowing) {
+                        manager.hide()
+                        false
+                    } else if (hasCameraPerm) {
+                        manager.show()
+                        true
+                    } else {
+                        false
+                    }
+                },
+                onSwitchCamera = { facecamManager?.switchCamera() },
+                onToggleFacecamShape = { facecamManager?.toggleShape() },
+                onStopClicked = {
+                    stopRecording()
+                    stopSelf()
+                }
+            )
+            overlayManager?.show(initialFacecamActive = shouldShowCam)
+        }
     }
 
     private fun createVideoFileDescriptor(): FileDescriptor? {
@@ -146,16 +186,19 @@ class RecordService : Service() {
         if (!isRecording) return
         isRecording = false
 
-        try {
-            mediaRecorder?.stop()
-            mediaRecorder?.reset()
-            mediaRecorder?.release()
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        facecamManager?.hide()
+        facecamManager = null
 
-        virtualDisplay?.release()
-        mediaProjection?.stop()
+        overlayManager?.hide()
+        overlayManager = null
+
+        avEncoder?.stop()
+        avEncoder = null
+
+        try {
+            mediaProjection?.stop()
+        } catch (_: Exception) {}
+        mediaProjection = null
 
         videoUri?.let { uri ->
             val values = ContentValues().apply {
@@ -163,6 +206,11 @@ class RecordService : Service() {
             }
             contentResolver.update(uri, values, null, null)
         }
+    }
+
+    override fun onDestroy() {
+        stopRecording()
+        super.onDestroy()
     }
 
     private fun createNotification(): Notification {

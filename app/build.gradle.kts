@@ -11,8 +11,8 @@ android {
         applicationId = "com.rec0rd.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1-final"
+        versionCode = 3
+        versionName = "1.2-stable"
     }
 
     buildTypes {
@@ -44,8 +44,8 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
 
-    // ML Kit Offline Face Tracking (FaceRig-lite)
-    implementation("com.google.mlkit:face-detection:16.1.7")
+    // ML Kit Offline Selfie Segmentation (Facecam Tanpa Latar)
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
     // Media3 Transformer (Video Editor)
     val media3Version = "1.4.1"

@@ -6,8 +6,8 @@ import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjection
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -35,15 +35,29 @@ class AudioMixerEngine(
 ) {
     private var internalRecord: AudioRecord? = null
     private var micRecord: AudioRecord? = null
-    private var noiseSuppressor: NoiseSuppressor? = null
-    private var captureThread: Thread? = null
-    private var robotPhase = 0.0
+    private var internalReaderThread: Thread? = null
+    private var micReaderThread: Thread? = null
+    private var mixerThread: Thread? = null
 
-    private val ringSize = 8192
-    private val ringBuffer = ShortArray(ringSize)
-    private var writePos = 0
-    private var readPosA = 0.0
-    private var readPosB = 2048.0
+    // Ring buffer terpisah untuk jalur internal & mikrofon agar tidak saling memblokir
+    private val streamRingSize = 16384
+    private val internalRing = ShortArray(streamRingSize)
+    private var internalWriteIdx = 0
+    private var internalReadIdx = 0
+    private val internalLock = Any()
+
+    private val micRing = ShortArray(streamRingSize)
+    private var micWriteIdx = 0
+    private var micReadIdx = 0
+    private val micLock = Any()
+
+    // State Phase-Locked Dual-Tap Pitch Shifter (4096 samples = ~93ms window)
+    private val fxRingSize = 4096
+    private val fxRingMask = fxRingSize - 1
+    private val fxDelayLine = ShortArray(fxRingSize)
+    private var fxWritePos = 0
+    private var fxPhaseA = 0f
+    private var robotPhase = 0.0
 
     @Volatile
     private var isRunning = false
@@ -103,11 +117,6 @@ class AudioMixerEngine(
 
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
                     micRecord = rec
-                    if (NoiseSuppressor.isAvailable()) {
-                        noiseSuppressor = NoiseSuppressor.create(rec.audioSessionId)?.apply {
-                            enabled = true
-                        }
-                    }
                 } else {
                     rec.release()
                 }
@@ -117,68 +126,108 @@ class AudioMixerEngine(
         }
 
         isRunning = true
-        try { internalRecord?.startRecording() } catch (_: Exception) {}
-        try { micRecord?.startRecording() } catch (_: Exception) {}
 
-        captureThread = Thread {
-            val chunkSize = 2048
-            val internalBuf = ByteArray(chunkSize)
-            val micBuf = ByteArray(chunkSize)
-            val fxMicBuf = ByteArray(chunkSize)
-            val mixedBuf = ByteArray(chunkSize)
-            val zeroBuf = ByteArray(chunkSize)
+        internalRecord?.let { rec ->
+            try { rec.startRecording() } catch (_: Exception) {}
+            internalReaderThread = Thread {
+                val buf = ShortArray(1024)
+                while (isRunning) {
+                    val read = rec.read(buf, 0, buf.size)
+                    if (read > 0) {
+                        synchronized(internalLock) {
+                            for (i in 0 until read) {
+                                internalRing[internalWriteIdx] = buf[i]
+                                internalWriteIdx = (internalWriteIdx + 1) % streamRingSize
+                                if (internalWriteIdx == internalReadIdx) {
+                                    internalReadIdx = (internalReadIdx + 1) % streamRingSize
+                                }
+                            }
+                        }
+                    } else {
+                        try { Thread.sleep(5) } catch (_: InterruptedException) {}
+                    }
+                }
+            }.apply {
+                priority = Thread.NORM_PRIORITY
+                start()
+            }
+        }
+
+        micRecord?.let { rec ->
+            try { rec.startRecording() } catch (_: Exception) {}
+            micReaderThread = Thread {
+                val buf = ShortArray(1024)
+                while (isRunning) {
+                    val read = rec.read(buf, 0, buf.size)
+                    if (read > 0) {
+                        synchronized(micLock) {
+                            for (i in 0 until read) {
+                                micRing[micWriteIdx] = buf[i]
+                                micWriteIdx = (micWriteIdx + 1) % streamRingSize
+                                if (micWriteIdx == micReadIdx) {
+                                    micReadIdx = (micReadIdx + 1) % streamRingSize
+                                }
+                            }
+                        }
+                    } else {
+                        try { Thread.sleep(5) } catch (_: InterruptedException) {}
+                    }
+                }
+            }.apply {
+                priority = Thread.NORM_PRIORITY
+                start()
+            }
+        }
+
+        mixerThread = Thread {
+            val frameSamples = 1024
+            val internalSamples = ShortArray(frameSamples)
+            val micSamples = ShortArray(frameSamples)
+            val outBytes = ByteArray(frameSamples * 2)
+            val frameDurationMs = (frameSamples * 1000L) / SAMPLE_RATE
 
             while (isRunning) {
-                val readInternal = if (internalRecord != null) {
-                    internalRecord?.read(internalBuf, 0, chunkSize) ?: -1
-                } else -1
+                val loopStart = System.currentTimeMillis()
 
-                val readMic = if (micRecord != null) {
-                    micRecord?.read(micBuf, 0, chunkSize) ?: -1
-                } else -1
+                val gotInternal = if (internalRecord != null) {
+                    popRingSamples(internalRing, internalLock, isInternal = true, dest = internalSamples, count = frameSamples)
+                } else 0
 
-                val validInternal = if (readInternal > 0) readInternal else 0
-                val validMic = if (readMic > 0) readMic else 0
+                val gotMic = if (micRecord != null) {
+                    popRingSamples(micRing, micLock, isInternal = false, dest = micSamples, count = frameSamples)
+                } else 0
 
-                if (validMic > 0) {
-                    applySmoothVoiceEffect(micBuf, fxMicBuf, validMic)
+                if (gotMic > 0) {
+                    applyContinuousVoiceEffect(micSamples, gotMic)
                 }
 
-                if (validInternal == 0 && validMic == 0) {
-                    try { Thread.sleep(12) } catch (_: InterruptedException) {}
-                    onPcmDataReady(zeroBuf, chunkSize)
-                    continue
+                val outSamples = when (audioMode) {
+                    AudioMode.INTERNAL_ONLY -> max(gotInternal, frameSamples)
+                    AudioMode.MIC_ONLY -> max(gotMic, frameSamples)
+                    AudioMode.INTERNAL_AND_MIC -> frameSamples
+                    AudioMode.MUTE -> 0
                 }
 
-                when (audioMode) {
-                    AudioMode.INTERNAL_ONLY -> {
-                        if (validInternal > 0) {
-                            onPcmDataReady(internalBuf, validInternal)
-                        } else {
-                            onPcmDataReady(zeroBuf, chunkSize)
+                if (outSamples > 0) {
+                    for (i in 0 until outSamples) {
+                        val sInt = if (i < gotInternal) internalSamples[i].toInt() else 0
+                        val sMic = if (i < gotMic) micSamples[i].toInt() else 0
+                        val mixed = when (audioMode) {
+                            AudioMode.INTERNAL_ONLY -> sInt
+                            AudioMode.MIC_ONLY -> sMic
+                            AudioMode.INTERNAL_AND_MIC -> max(-32768, min(32767, sInt + sMic))
+                            AudioMode.MUTE -> 0
                         }
+                        val bIdx = i * 2
+                        outBytes[bIdx] = (mixed and 0xFF).toByte()
+                        outBytes[bIdx + 1] = ((mixed shr 8) and 0xFF).toByte()
                     }
-                    AudioMode.MIC_ONLY -> {
-                        if (validMic > 0) {
-                            onPcmDataReady(fxMicBuf, validMic)
-                        } else {
-                            onPcmDataReady(zeroBuf, chunkSize)
-                        }
-                    }
-                    AudioMode.INTERNAL_AND_MIC -> {
-                        val outLen = max(validInternal, validMic)
-                        mixPcm16(
-                            internalBuf,
-                            validInternal,
-                            fxMicBuf,
-                            validMic,
-                            mixedBuf,
-                            outLen
-                        )
-                        onPcmDataReady(mixedBuf, outLen)
-                    }
-                    AudioMode.MUTE -> Unit
+                    onPcmDataReady(outBytes, outSamples * 2)
                 }
+
+                val elapsed = System.currentTimeMillis() - loopStart
+                val sleepMs = (frameDurationMs - elapsed).coerceAtLeast(2L)
+                try { Thread.sleep(sleepMs) } catch (_: InterruptedException) {}
             }
         }.apply {
             priority = Thread.NORM_PRIORITY
@@ -186,99 +235,111 @@ class AudioMixerEngine(
         }
     }
 
-    private fun applySmoothVoiceEffect(inBuf: ByteArray, outBuf: ByteArray, length: Int) {
-        if (voiceEffect == VoiceEffect.NORMAL) {
-            System.arraycopy(inBuf, 0, outBuf, 0, length)
-            return
-        }
+    private fun popRingSamples(
+        ring: ShortArray,
+        lock: Any,
+        isInternal: Boolean,
+        dest: ShortArray,
+        count: Int
+    ): Int {
+        synchronized(lock) {
+            var rIdx = if (isInternal) internalReadIdx else micReadIdx
+            val wIdx = if (isInternal) internalWriteIdx else micWriteIdx
+            val available = (wIdx - rIdx + streamRingSize) % streamRingSize
+            val toRead = min(available, count)
 
-        val sampleCount = length / 2
+            for (i in 0 until toRead) {
+                dest[i] = ring[rIdx]
+                rIdx = (rIdx + 1) % streamRingSize
+            }
+            for (i in toRead until count) {
+                dest[i] = 0
+            }
+
+            if (isInternal) {
+                internalReadIdx = rIdx
+            } else {
+                micReadIdx = rIdx
+            }
+            return toRead
+        }
+    }
+
+    private fun applyContinuousVoiceEffect(samples: ShortArray, count: Int) {
+        if (voiceEffect == VoiceEffect.NORMAL) return
+
         if (voiceEffect == VoiceEffect.ROBOT) {
-            for (idx in 0 until sampleCount) {
-                val bytePos = idx * 2
-                val sample = ((inBuf[bytePos + 1].toInt() shl 8) or (inBuf[bytePos].toInt() and 0xFF)).toShort().toInt()
-                val mod = sin(robotPhase)
-                robotPhase += 0.09
-                if (robotPhase > 6.28318) robotPhase -= 6.28318
-                val processed = max(-32768, min(32767, (sample * mod * 1.15).toInt()))
-                outBuf[bytePos] = (processed and 0xFF).toByte()
-                outBuf[bytePos + 1] = ((processed shr 8) and 0xFF).toByte()
+            // 35Hz carrier modulation dengan 35% dry blend agar ucapan tetap jelas dan tidak terputus
+            val phaseStep = (2.0 * Math.PI * 35.0) / SAMPLE_RATE.toDouble()
+            for (i in 0 until count) {
+                val s = samples[i].toDouble()
+                val carrier = 0.35 + 0.65 * sin(robotPhase)
+                robotPhase += phaseStep
+                if (robotPhase > 6.2831853) robotPhase -= 6.2831853
+                val out = (s * carrier * 1.25).toInt().coerceIn(-32768, 32767)
+                samples[i] = out.toShort()
             }
             return
         }
 
-        val pitchFactor = if (voiceEffect == VoiceEffect.CAT_HIGH) 1.38 else 0.75
-        val windowLen = 2048.0
+        // Phase-Locked Dual-Tap Overlap-Add Pitch Shifter (wA + wB = 1.0 selalu konstan)
+        val isHigh = (voiceEffect == VoiceEffect.CAT_HIGH)
+        val pitchFactor = if (isHigh) 1.36f else 0.76f
+        val maxSweep = 1800f
+        val minDelay = 32f
+        val phaseStep = abs(pitchFactor - 1.0f) / maxSweep
 
-        for (idx in 0 until sampleCount) {
-            val bytePos = idx * 2
-            val sample = ((inBuf[bytePos + 1].toInt() shl 8) or (inBuf[bytePos].toInt() and 0xFF)).toShort()
-            ringBuffer[writePos] = sample
+        for (i in 0 until count) {
+            fxDelayLine[fxWritePos] = samples[i]
 
-            val distA = ((writePos - readPosA) + ringSize) % ringSize
-            val weightA = sin(Math.PI * min(windowLen, distA) / windowLen)
-            val valA = readInterpolated(readPosA)
+            val phaseB = if (fxPhaseA >= 0.5f) fxPhaseA - 0.5f else fxPhaseA + 0.5f
 
-            val distB = ((writePos - readPosB) + ringSize) % ringSize
-            val weightB = sin(Math.PI * min(windowLen, distB) / windowLen)
-            val valB = readInterpolated(readPosB)
+            val delayA = if (isHigh) {
+                minDelay + (1.0f - fxPhaseA) * maxSweep
+            } else {
+                minDelay + fxPhaseA * maxSweep
+            }
 
-            val wSum = max(0.001, weightA + weightB)
-            val blended = ((valA * weightA + valB * weightB) / wSum).toInt()
-            val clamped = max(-32768, min(32767, blended))
+            val delayB = if (isHigh) {
+                minDelay + (1.0f - phaseB) * maxSweep
+            } else {
+                minDelay + phaseB * maxSweep
+            }
 
-            outBuf[bytePos] = (clamped and 0xFF).toByte()
-            outBuf[bytePos + 1] = ((clamped shr 8) and 0xFF).toByte()
+            val wA = 1.0f - abs(2.0f * fxPhaseA - 1.0f)
+            val wB = 1.0f - abs(2.0f * phaseB - 1.0f)
 
-            writePos = (writePos + 1) % ringSize
-            readPosA = (readPosA + pitchFactor) % ringSize
-            readPosB = (readPosB + pitchFactor) % ringSize
+            val tapA = readDelayedSample(fxWritePos, delayA)
+            val tapB = readDelayedSample(fxWritePos, delayB)
+
+            val blended = (tapA * wA + tapB * wB).toInt().coerceIn(-32768, 32767)
+            samples[i] = blended.toShort()
+
+            fxWritePos = (fxWritePos + 1) and fxRingMask
+            fxPhaseA += phaseStep
+            if (fxPhaseA >= 1.0f) fxPhaseA -= 1.0f
         }
     }
 
-    private fun readInterpolated(pos: Double): Double {
-        val idx0 = pos.toInt() % ringSize
-        val idx1 = (idx0 + 1) % ringSize
-        val frac = pos - pos.toInt()
-        return ringBuffer[idx0] * (1.0 - frac) + ringBuffer[idx1] * frac
-    }
-
-    private fun mixPcm16(
-        bufA: ByteArray,
-        lenA: Int,
-        bufB: ByteArray,
-        lenB: Int,
-        outBuf: ByteArray,
-        length: Int
-    ) {
-        var i = 0
-        while (i + 1 < length) {
-            val sampleA = if (i + 1 < lenA) {
-                ((bufA[i + 1].toInt() shl 8) or (bufA[i].toInt() and 0xFF)).toShort().toInt()
-            } else 0
-
-            val sampleB = if (i + 1 < lenB) {
-                ((bufB[i + 1].toInt() shl 8) or (bufB[i].toInt() and 0xFF)).toShort().toInt()
-            } else 0
-
-            val mixed = max(-32768, min(32767, sampleA + sampleB))
-            outBuf[i] = (mixed and 0xFF).toByte()
-            outBuf[i + 1] = ((mixed shr 8) and 0xFF).toByte()
-            i += 2
-        }
+    private fun readDelayedSample(writePos: Int, delaySamples: Float): Float {
+        val dInt = delaySamples.toInt()
+        val frac = delaySamples - dInt
+        val idx0 = (writePos - dInt) and fxRingMask
+        val idx1 = (idx0 - 1) and fxRingMask
+        return fxDelayLine[idx0] * (1.0f - frac) + fxDelayLine[idx1] * frac
     }
 
     fun stop() {
         isRunning = false
-        try { captureThread?.join(500) } catch (_: Exception) {}
+        try { internalReaderThread?.join(300) } catch (_: Exception) {}
+        try { micReaderThread?.join(300) } catch (_: Exception) {}
+        try { mixerThread?.join(400) } catch (_: Exception) {}
         try {
-            noiseSuppressor?.release()
             internalRecord?.stop()
             internalRecord?.release()
             micRecord?.stop()
             micRecord?.release()
         } catch (_: Exception) {}
-        noiseSuppressor = null
         internalRecord = null
         micRecord = null
     }

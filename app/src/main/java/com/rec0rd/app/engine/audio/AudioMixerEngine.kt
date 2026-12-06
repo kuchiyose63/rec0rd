@@ -8,9 +8,13 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 enum class AudioMode {
     INTERNAL_AND_MIC,
@@ -26,6 +30,44 @@ enum class VoiceEffect {
     ROBOT
 }
 
+private class BiquadFilter(
+    freqHz: Double,
+    q: Double,
+    gainDb: Double,
+    sampleRate: Double
+) {
+    private val b0: Double
+    private val b1: Double
+    private val b2: Double
+    private val a1: Double
+    private val a2: Double
+
+    private var z1 = 0.0
+    private var z2 = 0.0
+
+    init {
+        val a = 10.0.pow(gainDb / 40.0)
+        val w0 = 2.0 * Math.PI * freqHz / sampleRate
+        val sinW0 = sin(w0)
+        val cosW0 = cos(w0)
+        val alpha = sinW0 / (2.0 * q)
+
+        val a0 = 1.0 + alpha / a
+        b0 = (1.0 + alpha * a) / a0
+        b1 = (-2.0 * cosW0) / a0
+        b2 = (1.0 - alpha * a) / a0
+        a1 = (-2.0 * cosW0) / a0
+        a2 = (1.0 - alpha / a) / a0
+    }
+
+    fun process(input: Double): Double {
+        val output = b0 * input + z1
+        z1 = b1 * input - a1 * output + z2
+        z2 = b2 * input - a2 * output
+        return output
+    }
+}
+
 class AudioMixerEngine(
     private val mediaProjection: MediaProjection,
     private val audioMode: AudioMode,
@@ -39,7 +81,7 @@ class AudioMixerEngine(
     private var micReaderThread: Thread? = null
     private var mixerThread: Thread? = null
 
-    // Ring buffer terpisah untuk jalur internal & mikrofon agar tidak saling memblokir
+    // Ring buffer terpisah untuk jalur internal & mikrofon
     private val streamRingSize = 16384
     private val internalRing = ShortArray(streamRingSize)
     private var internalWriteIdx = 0
@@ -51,7 +93,25 @@ class AudioMixerEngine(
     private var micReadIdx = 0
     private val micLock = Any()
 
-    // State Phase-Locked Dual-Tap Pitch Shifter (4096 samples = ~93ms window)
+    // Studio Vocal DSP Chain State (Zero-Allocation)
+    private val hpfAlpha = 0.98803
+    private var hpfPrevIn = 0.0
+    private var hpfPrevOut = 0.0
+
+    private val gateAttackCoeff = exp(-1.0 / (0.004 * SAMPLE_RATE))
+    private val gateReleaseCoeff = exp(-1.0 / (0.150 * SAMPLE_RATE))
+    private var gateEnvelope = 0.0
+    private var gateCurrentGain = 0.14
+
+    private val warmthEq = BiquadFilter(freqHz = 145.0, q = 1.1, gainDb = 2.2, sampleRate = SAMPLE_RATE.toDouble())
+    private val deMudEq = BiquadFilter(freqHz = 285.0, q = 1.25, gainDb = -3.2, sampleRate = SAMPLE_RATE.toDouble())
+    private val clarityEq = BiquadFilter(freqHz = 3600.0, q = 1.0, gainDb = 3.8, sampleRate = SAMPLE_RATE.toDouble())
+
+    private val compAttackCoeff = exp(-1.0 / (0.006 * SAMPLE_RATE))
+    private val compReleaseCoeff = exp(-1.0 / (0.095 * SAMPLE_RATE))
+    private var compEnvelope = 0.0
+
+    // State Phase-Locked Dual-Tap Pitch Shifter
     private val fxRingSize = 4096
     private val fxRingMask = fxRingSize - 1
     private val fxDelayLine = ShortArray(fxRingSize)
@@ -198,7 +258,12 @@ class AudioMixerEngine(
                 } else 0
 
                 if (gotMic > 0) {
+                    // 1. Bersihkan & poles karakter suara mentah (HPF + Noise Gate + 3-Band EQ)
+                    processStudioPreChain(micSamples, gotMic)
+                    // 2. Terapkan efek suara pilihan (jika bukan Normal)
                     applyContinuousVoiceEffect(micSamples, gotMic)
+                    // 3. Ratakan dinamika volume & cegah pecah (Compressor + Soft Limiter)
+                    processStudioDynamics(micSamples, gotMic)
                 }
 
                 val outSamples = when (audioMode) {
@@ -215,7 +280,11 @@ class AudioMixerEngine(
                         val mixed = when (audioMode) {
                             AudioMode.INTERNAL_ONLY -> sInt
                             AudioMode.MIC_ONLY -> sMic
-                            AudioMode.INTERNAL_AND_MIC -> max(-32768, min(32767, sInt + sMic))
+                            AudioMode.INTERNAL_AND_MIC -> {
+                                // Turunkan audio game sedikit (82%) agar suara vokal terdengar jelas di depan
+                                val duckedInt = (sInt * 210) shr 8
+                                max(-32768, min(32767, duckedInt + sMic))
+                            }
                             AudioMode.MUTE -> 0
                         }
                         val bIdx = i * 2
@@ -233,6 +302,89 @@ class AudioMixerEngine(
             priority = Thread.NORM_PRIORITY
             start()
         }
+    }
+
+    private fun processStudioPreChain(samples: ShortArray, count: Int) {
+        val gateThreshold = 420.0 // ~ -38 dBFS ambang desis ruangan
+        val floorGain = 0.14
+
+        for (i in 0 until count) {
+            val raw = samples[i].toDouble()
+
+            // 1. High-Pass Filter 85 Hz (buang dengung AC/kipas & getaran)
+            val hp = hpfAlpha * (hpfPrevOut + raw - hpfPrevIn)
+            hpfPrevIn = raw
+            hpfPrevOut = hp
+
+            // 2. Smooth Noise Gate (redam desis saat diam tanpa memotong awal kata)
+            val level = abs(hp)
+            gateEnvelope = if (level > gateEnvelope) {
+                gateAttackCoeff * gateEnvelope + (1.0 - gateAttackCoeff) * level
+            } else {
+                gateReleaseCoeff * gateEnvelope + (1.0 - gateReleaseCoeff) * level
+            }
+
+            val targetGain = if (gateEnvelope >= gateThreshold) {
+                1.0
+            } else {
+                val ratio = (gateEnvelope / gateThreshold).coerceIn(0.0, 1.0)
+                floorGain + (1.0 - floorGain) * (ratio * ratio)
+            }
+            gateCurrentGain += (targetGain - gateCurrentGain) * 0.04
+            val gated = hp * gateCurrentGain
+
+            // 3. 3-Band Studio Vocal EQ (Warmth 145Hz + Anti-Mendem 285Hz + Clarity 3.6kHz)
+            var eqOut = warmthEq.process(gated)
+            eqOut = deMudEq.process(eqOut)
+            eqOut = clarityEq.process(eqOut)
+
+            samples[i] = eqOut.toInt().coerceIn(-32768, 32767).toShort()
+        }
+    }
+
+    private fun processStudioDynamics(samples: ShortArray, count: Int) {
+        val compThreshold = 5200.0 // ~ -16 dBFS
+        val invRatio = 1.0 / 3.2     // Kompresi 3.2:1 agar suara pelan & keras seimbang
+        val makeupGain = 1.48        // +3.4 dB dorongan vokal studio
+        val limiterKnee = 25500.0
+        val limiterHeadroom = 6200.0
+
+        var sumSquares = 0.0
+
+        for (i in 0 until count) {
+            val x = samples[i].toDouble()
+            val absX = abs(x)
+
+            compEnvelope = if (absX > compEnvelope) {
+                compAttackCoeff * compEnvelope + (1.0 - compAttackCoeff) * absX
+            } else {
+                compReleaseCoeff * compEnvelope + (1.0 - compReleaseCoeff) * absX
+            }
+
+            val compGain = if (compEnvelope > compThreshold) {
+                val targetEnv = compThreshold + (compEnvelope - compThreshold) * invRatio
+                targetEnv / compEnvelope
+            } else {
+                1.0
+            }
+
+            var boosted = x * compGain * makeupGain
+
+            // Soft-knee brickwall limiter agar teriakan/tawa tidak pecah
+            val absBoosted = abs(boosted)
+            if (absBoosted > limiterKnee) {
+                val excess = absBoosted - limiterKnee
+                val limitedMag = limiterKnee + limiterHeadroom * (excess / (excess + limiterHeadroom))
+                boosted = if (boosted >= 0.0) limitedMag else -limitedMag
+            }
+
+            val finalSample = boosted.toInt().coerceIn(-32768, 32767)
+            samples[i] = finalSample.toShort()
+            sumSquares += finalSample.toDouble() * finalSample.toDouble()
+        }
+
+        val rms = (sqrt(sumSquares / max(1, count)) / 32768.0).toFloat().coerceIn(0f, 1f)
+        onMicAmplitude(rms)
     }
 
     private fun popRingSamples(
@@ -269,20 +421,18 @@ class AudioMixerEngine(
         if (voiceEffect == VoiceEffect.NORMAL) return
 
         if (voiceEffect == VoiceEffect.ROBOT) {
-            // 35Hz carrier modulation dengan 35% dry blend agar ucapan tetap jelas dan tidak terputus
             val phaseStep = (2.0 * Math.PI * 35.0) / SAMPLE_RATE.toDouble()
             for (i in 0 until count) {
                 val s = samples[i].toDouble()
                 val carrier = 0.35 + 0.65 * sin(robotPhase)
                 robotPhase += phaseStep
                 if (robotPhase > 6.2831853) robotPhase -= 6.2831853
-                val out = (s * carrier * 1.25).toInt().coerceIn(-32768, 32767)
+                val out = (s * carrier * 1.2).toInt().coerceIn(-32768, 32767)
                 samples[i] = out.toShort()
             }
             return
         }
 
-        // Phase-Locked Dual-Tap Overlap-Add Pitch Shifter (wA + wB = 1.0 selalu konstan)
         val isHigh = (voiceEffect == VoiceEffect.CAT_HIGH)
         val pitchFactor = if (isHigh) 1.36f else 0.76f
         val maxSweep = 1800f

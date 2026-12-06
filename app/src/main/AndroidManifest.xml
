@@ -32,4 +32,4 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection|camera|microphone" />
     </application>
-</manifest>
+</manifest

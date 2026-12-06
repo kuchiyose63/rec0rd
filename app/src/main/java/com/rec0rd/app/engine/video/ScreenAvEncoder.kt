@@ -12,6 +12,7 @@ import com.rec0rd.app.engine.audio.AudioMixerEngine
 import com.rec0rd.app.engine.audio.AudioMode
 import com.rec0rd.app.engine.audio.VoiceEffect
 import java.io.FileDescriptor
+import kotlin.math.max
 
 class ScreenAvEncoder(
     private val width: Int,
@@ -36,18 +37,27 @@ class ScreenAvEncoder(
     private var audioTrackIndex = -1
     private var muxerStarted = false
 
+    // Normalisasi timestamp agar durasi video selalu mulai dari 0 detik
+    private var firstVideoPtsUs = -1L
+    private var lastVideoPtsUs = 0L
+    private var firstAudioPtsUs = -1L
+    private var lastAudioPtsUs = 0L
+
     @Volatile
     private var isEncoding = false
     private var videoDrainThread: Thread? = null
     private var audioDrainThread: Thread? = null
     private val muxerLock = Any()
-    private var startTimeNs = 0L
 
     private val hasAudio: Boolean
         get() = audioMode != AudioMode.MUTE
 
     fun start() {
-        startTimeNs = System.nanoTime()
+        firstVideoPtsUs = -1L
+        lastVideoPtsUs = 0L
+        firstAudioPtsUs = -1L
+        lastAudioPtsUs = 0L
+
         mediaMuxer = MediaMuxer(outputFd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
         setupVideoEncoder()
@@ -109,7 +119,7 @@ class ScreenAvEncoder(
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8192)
         }
 
-        audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+        audioEncoder = MediaCodec.createAudioEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
             configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             start()
         }
@@ -124,8 +134,15 @@ class ScreenAvEncoder(
                 val inputBuffer = encoder.getInputBuffer(inputIndex) ?: return
                 inputBuffer.clear()
                 inputBuffer.put(pcmData, 0, length)
-                val ptsUs = (System.nanoTime() - startTimeNs) / 1000L
-                encoder.queueInputBuffer(inputIndex, 0, length, ptsUs, 0)
+
+                val rawUs = System.nanoTime() / 1000L
+                if (firstAudioPtsUs < 0L) {
+                    firstAudioPtsUs = rawUs
+                }
+                val normalizedPts = max(lastAudioPtsUs + 1L, rawUs - firstAudioPtsUs)
+                lastAudioPtsUs = normalizedPts
+
+                encoder.queueInputBuffer(inputIndex, 0, length, normalizedPts, 0)
             }
         } catch (_: Exception) {}
     }
@@ -153,6 +170,13 @@ class ScreenAvEncoder(
                 if (encodedData != null && bufferInfo.size > 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                     synchronized(muxerLock) {
                         if (muxerStarted && videoTrackIndex != -1) {
+                            if (firstVideoPtsUs < 0L) {
+                                firstVideoPtsUs = bufferInfo.presentationTimeUs
+                            }
+                            val normalizedPts = max(lastVideoPtsUs + 1L, bufferInfo.presentationTimeUs - firstVideoPtsUs)
+                            lastVideoPtsUs = normalizedPts
+                            bufferInfo.presentationTimeUs = normalizedPts
+
                             encodedData.position(bufferInfo.offset)
                             encodedData.limit(bufferInfo.offset + bufferInfo.size)
                             mediaMuxer?.writeSampleData(videoTrackIndex, encodedData, bufferInfo)

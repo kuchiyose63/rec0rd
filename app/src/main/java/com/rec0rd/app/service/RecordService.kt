@@ -213,9 +213,7 @@ class RecordService : LifecycleService() {
         avEncoder?.stop()
         avEncoder = null
 
-        try {
-            mediaProjection?.stop()
-        } catch (_: Exception) {}
+        try { mediaProjection?.stop() } catch (_: Exception) {}
         mediaProjection = null
 
         videoUri?.let { uri ->

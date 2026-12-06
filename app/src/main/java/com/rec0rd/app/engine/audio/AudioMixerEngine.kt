@@ -40,6 +40,12 @@ class AudioMixerEngine(
     private var captureThread: Thread? = null
     private var robotPhase = 0.0
 
+    private val ringSize = 8192
+    private val ringBuffer = ShortArray(ringSize)
+    private var writePos = 0
+    private var readPosA = 0.0
+    private var readPosB = 2048.0
+
     @Volatile
     private var isRunning = false
 
@@ -63,79 +69,120 @@ class AudioMixerEngine(
             .build()
 
         if (audioMode == AudioMode.INTERNAL_AND_MIC || audioMode == AudioMode.INTERNAL_ONLY) {
-            val captureConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
-                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                .build()
+            try {
+                val captureConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build()
 
-            internalRecord = AudioRecord.Builder()
-                .setAudioPlaybackCaptureConfig(captureConfig)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(bufferSize)
-                .build()
+                val rec = AudioRecord.Builder()
+                    .setAudioPlaybackCaptureConfig(captureConfig)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferSize)
+                    .build()
+
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    internalRecord = rec
+                } else {
+                    rec.release()
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
         }
 
         if (audioMode == AudioMode.INTERNAL_AND_MIC || audioMode == AudioMode.MIC_ONLY) {
-            micRecord = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                SAMPLE_RATE,
-                CHANNEL_CONFIG,
-                AUDIO_FORMAT,
-                bufferSize
-            )
+            try {
+                // Gunakan MIC standar agar sistem tidak membisukan audio internal
+                val rec = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    CHANNEL_CONFIG,
+                    AUDIO_FORMAT,
+                    bufferSize
+                )
 
-            micRecord?.audioSessionId?.let { sessionId ->
-                if (NoiseSuppressor.isAvailable()) {
-                    noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply {
-                        enabled = true
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    micRecord = rec
+                    if (NoiseSuppressor.isAvailable()) {
+                        noiseSuppressor = NoiseSuppressor.create(rec.audioSessionId)?.apply {
+                            enabled = true
+                        }
                     }
+                } else {
+                    rec.release()
                 }
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
         }
 
         isRunning = true
-        internalRecord?.startRecording()
-        micRecord?.startRecording()
+        try { internalRecord?.startRecording() } catch (_: Exception) {}
+        try { micRecord?.startRecording() } catch (_: Exception) {}
 
         captureThread = Thread {
-            val internalBuf = ByteArray(2048)
-            val micBuf = ByteArray(2048)
-            val fxMicBuf = ByteArray(2048)
-            val mixedBuf = ByteArray(2048)
+            val chunkSize = 2048
+            val internalBuf = ByteArray(chunkSize)
+            val micBuf = ByteArray(chunkSize)
+            val fxMicBuf = ByteArray(chunkSize)
+            val mixedBuf = ByteArray(chunkSize)
+            val zeroBuf = ByteArray(chunkSize)
 
             while (isRunning) {
-                val readInternal = internalRecord?.read(internalBuf, 0, internalBuf.size) ?: 0
-                val readMic = micRecord?.read(micBuf, 0, micBuf.size) ?: 0
+                val readInternal = if (internalRecord != null) {
+                    internalRecord?.read(internalBuf, 0, chunkSize) ?: -1
+                } else -1
 
-                if (readMic > 0) {
-                    val amp = calculateAmplitude(micBuf, readMic)
+                val readMic = if (micRecord != null) {
+                    micRecord?.read(micBuf, 0, chunkSize) ?: -1
+                } else -1
+
+                val validInternal = if (readInternal > 0) readInternal else 0
+                val validMic = if (readMic > 0) readMic else 0
+
+                if (validMic > 0) {
+                    val amp = calculateAmplitude(micBuf, validMic)
                     onMicAmplitude(amp)
-                    applyVoiceEffect(micBuf, fxMicBuf, readMic)
+                    applySmoothVoiceEffect(micBuf, fxMicBuf, validMic)
                 } else {
                     onMicAmplitude(0f)
                 }
 
+                // Jika kedua sumber belum menghasilkan data pada siklus ini, tidur singkat agar timing tetap stabil
+                if (validInternal == 0 && validMic == 0) {
+                    try { Thread.sleep(10) } catch (_: InterruptedException) {}
+                    onPcmDataReady(zeroBuf, chunkSize)
+                    continue
+                }
+
                 when (audioMode) {
                     AudioMode.INTERNAL_ONLY -> {
-                        if (readInternal > 0) onPcmDataReady(internalBuf, readInternal)
+                        if (validInternal > 0) {
+                            onPcmDataReady(internalBuf, validInternal)
+                        } else {
+                            onPcmDataReady(zeroBuf, chunkSize)
+                        }
                     }
                     AudioMode.MIC_ONLY -> {
-                        if (readMic > 0) onPcmDataReady(fxMicBuf, readMic)
+                        if (validMic > 0) {
+                            onPcmDataReady(fxMicBuf, validMic)
+                        } else {
+                            onPcmDataReady(zeroBuf, chunkSize)
+                        }
                     }
                     AudioMode.INTERNAL_AND_MIC -> {
-                        val validBytes = max(readInternal, readMic)
-                        if (validBytes > 0) {
-                            mixPcm16(
-                                internalBuf,
-                                if (readInternal > 0) readInternal else 0,
-                                fxMicBuf,
-                                if (readMic > 0) readMic else 0,
-                                mixedBuf,
-                                validBytes
-                            )
-                            onPcmDataReady(mixedBuf, validBytes)
-                        }
+                        val outLen = max(validInternal, validMic)
+                        mixPcm16(
+                            internalBuf,
+                            validInternal,
+                            fxMicBuf,
+                            validMic,
+                            mixedBuf,
+                            outLen
+                        )
+                        onPcmDataReady(mixedBuf, outLen)
                     }
                     AudioMode.MUTE -> Unit
                 }
@@ -155,41 +202,65 @@ class AudioMixerEngine(
             if (absSample > maxVal) maxVal = absSample
             i += 2
         }
-        return min(1f, maxVal / 12000f)
+        return min(1f, maxVal / 9000f)
     }
 
-    private fun applyVoiceEffect(inBuf: ByteArray, outBuf: ByteArray, length: Int) {
+    private fun applySmoothVoiceEffect(inBuf: ByteArray, outBuf: ByteArray, length: Int) {
         if (voiceEffect == VoiceEffect.NORMAL) {
             System.arraycopy(inBuf, 0, outBuf, 0, length)
             return
         }
+
         val sampleCount = length / 2
-        val pitchRatio = when (voiceEffect) {
-            VoiceEffect.CAT_HIGH -> 1.45f
-            VoiceEffect.DEEP_BASS -> 0.72f
-            else -> 1.0f
+        if (voiceEffect == VoiceEffect.ROBOT) {
+            for (idx in 0 until sampleCount) {
+                val bytePos = idx * 2
+                val sample = ((inBuf[bytePos + 1].toInt() shl 8) or (inBuf[bytePos].toInt() and 0xFF)).toShort().toInt()
+                val mod = sin(robotPhase)
+                robotPhase += 0.09
+                if (robotPhase > 6.28318) robotPhase -= 6.28318
+                val processed = max(-32768, min(32767, (sample * mod * 1.15).toInt()))
+                outBuf[bytePos] = (processed and 0xFF).toByte()
+                outBuf[bytePos + 1] = ((processed shr 8) and 0xFF).toByte()
+            }
+            return
         }
+
+        // Granular dual-head ring buffer pitch shifter (halus tanpa klik)
+        val pitchFactor = if (voiceEffect == VoiceEffect.CAT_HIGH) 1.38 else 0.75
+        val windowLen = 2048.0
 
         for (idx in 0 until sampleCount) {
-            val srcIdx = if (voiceEffect == VoiceEffect.ROBOT) {
-                idx
-            } else {
-                ((idx * pitchRatio).toInt()) % max(1, sampleCount)
-            }
-            val bytePos = srcIdx * 2
-            var sample = ((inBuf[bytePos + 1].toInt() shl 8) or (inBuf[bytePos].toInt() and 0xFF)).toShort().toInt()
+            val bytePos = idx * 2
+            val sample = ((inBuf[bytePos + 1].toInt() shl 8) or (inBuf[bytePos].toInt() and 0xFF)).toShort()
+            ringBuffer[writePos] = sample
 
-            if (voiceEffect == VoiceEffect.ROBOT) {
-                val mod = sin(robotPhase)
-                robotPhase += 0.08
-                if (robotPhase > 6.28318) robotPhase -= 6.28318
-                sample = (sample * mod).toInt()
-            }
+            val distA = ((writePos - readPosA) + ringSize) % ringSize
+            val weightA = sin(Math.PI * min(windowLen, distA) / windowLen)
+            val valA = readInterpolated(readPosA)
 
-            val clamped = max(-32768, min(32767, sample))
-            outBuf[idx * 2] = (clamped and 0xFF).toByte()
-            outBuf[idx * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
+            val distB = ((writePos - readPosB) + ringSize) % ringSize
+            val weightB = sin(Math.PI * min(windowLen, distB) / windowLen)
+            val valB = readInterpolated(readPosB)
+
+            val wSum = max(0.001, weightA + weightB)
+            val blended = ((valA * weightA + valB * weightB) / wSum).toInt()
+            val clamped = max(-32768, min(32767, blended))
+
+            outBuf[bytePos] = (clamped and 0xFF).toByte()
+            outBuf[bytePos + 1] = ((clamped shr 8) and 0xFF).toByte()
+
+            writePos = (writePos + 1) % ringSize
+            readPosA = (readPosA + pitchFactor) % ringSize
+            readPosB = (readPosB + pitchFactor) % ringSize
         }
+    }
+
+    private fun readInterpolated(pos: Double): Double {
+        val idx0 = pos.toInt() % ringSize
+        val idx1 = (idx0 + 1) % ringSize
+        val frac = pos - pos.toInt()
+        return ringBuffer[idx0] * (1.0 - frac) + ringBuffer[idx1] * frac
     }
 
     private fun mixPcm16(
@@ -219,10 +290,7 @@ class AudioMixerEngine(
 
     fun stop() {
         isRunning = false
-        try {
-            captureThread?.join(500)
-        } catch (_: Exception) {}
-
+        try { captureThread?.join(500) } catch (_: Exception) {}
         try {
             noiseSuppressor?.release()
             internalRecord?.stop()
@@ -230,7 +298,6 @@ class AudioMixerEngine(
             micRecord?.stop()
             micRecord?.release()
         } catch (_: Exception) {}
-
         noiseSuppressor = null
         internalRecord = null
         micRecord = null

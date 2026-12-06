@@ -81,17 +81,9 @@ class FloatingOverlayManager(
             visibility = View.GONE
         }
 
-        btnCam.setOnClickListener {
-            btnCam.text = onCycleFacecamMode()
-        }
-
-        btnFlip.setOnClickListener {
-            onSwitchCamera()
-        }
-
-        btnShape.setOnClickListener {
-            onToggleFacecamShape()
-        }
+        btnCam.setOnClickListener { btnCam.text = onCycleFacecamMode() }
+        btnFlip.setOnClickListener { onSwitchCamera() }
+        btnShape.setOnClickListener { onToggleFacecamShape() }
 
         btnBrush.setOnClickListener {
             toggleBrushMode()
@@ -105,13 +97,8 @@ class FloatingOverlayManager(
             (btnColor.background as? GradientDrawable)?.setColor(nextColor)
         }
 
-        btnClear.setOnClickListener {
-            brushView?.clearCanvas()
-        }
-
-        btnStop.setOnClickListener {
-            onStopClicked()
-        }
+        btnClear.setOnClickListener { brushView?.clearCanvas() }
+        btnStop.setOnClickListener { onStopClicked() }
 
         container.addView(btnMain)
         container.addView(btnCam)
@@ -222,9 +209,7 @@ class FloatingOverlayManager(
 
     private fun removeBrushView() {
         brushView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) {}
+            try { windowManager.removeView(it) } catch (_: Exception) {}
             brushView = null
         }
     }
@@ -232,9 +217,7 @@ class FloatingOverlayManager(
     fun hide() {
         removeBrushView()
         floatingContainer?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) {}
+            try { windowManager.removeView(it) } catch (_: Exception) {}
             floatingContainer = null
         }
         isBrushActive = false

@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -13,10 +14,19 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
+import kotlin.math.roundToInt
+
+data class FloatingMenuConfig(
+    val enabled: Boolean = true,
+    val buttonSizeDp: Int = 40,
+    val alpha: Float = 0.85f,
+    val showLabels: Boolean = true
+)
 
 class FloatingOverlayManager(
     private val context: Context,
-    private val onCycleFacecamMode: () -> String,
+    private val config: FloatingMenuConfig = FloatingMenuConfig(),
+    private val onCycleFacecamMode: () -> Pair<String, String>,
     private val onSwitchCamera: () -> Unit,
     private val onToggleFacecamShape: () -> Unit,
     private val onStopClicked: () -> Unit
@@ -43,51 +53,54 @@ class FloatingOverlayManager(
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+    private fun dpToPx(dp: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            dp.toFloat(),
+            context.resources.displayMetrics
+        ).roundToInt()
+    }
+
     @SuppressLint("ClickableViewAccessibility")
-    fun show(initialCamLabel: String = "📷") {
-        if (floatingContainer != null) return
+    fun show(initialCamIcon: String = "📷", initialCamLabel: String = "Cam Off") {
+        if (!config.enabled || floatingContainer != null) return
 
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(14, 10, 14, 10)
+            alpha = config.alpha
+            setPadding(dpToPx(6), dpToPx(6), dpToPx(6), dpToPx(6))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC1C1C1E"))
-                cornerRadius = 60f
+                setColor(Color.parseColor("#D918181E"))
+                cornerRadius = dpToPx(28).toFloat()
             }
         }
 
-        val btnMain = createBubbleButton("REC", Color.parseColor("#FF3B30"))
-        val btnCam = createBubbleButton(initialCamLabel, Color.parseColor("#3A3A3C")).apply {
-            visibility = View.GONE
+        val (itemMain, btnMain) = createMenuItem("REC", "Menu", Color.parseColor("#FF3B30"))
+        val (itemCam, btnCam, lblCam) = createMenuItemWithLabel(initialCamIcon, initialCamLabel, Color.parseColor("#3A3A3C"))
+        val (itemFlip, btnFlip) = createMenuItem("🔄", "Balik", Color.parseColor("#3A3A3C"))
+        val (itemShape, btnShape) = createMenuItem("🔲", "Bentuk", Color.parseColor("#3A3A3C"))
+        val (itemBrush, btnBrush) = createMenuItem("✏️", "Kuas", Color.parseColor("#3A3A3C")).also {
+            it.first.alpha = 0.55f
         }
-        val btnFlip = createBubbleButton("🔄", Color.parseColor("#3A3A3C")).apply {
-            visibility = View.GONE
-        }
-        val btnShape = createBubbleButton("🔲", Color.parseColor("#3A3A3C")).apply {
-            visibility = View.GONE
-        }
-        val btnBrush = createBubbleButton("✏️", Color.parseColor("#3A3A3C")).apply {
-            visibility = View.GONE
-            alpha = 0.5f
-        }
-        val btnColor = createBubbleButton("🎨", Color.parseColor("#3A3A3C")).apply {
-            visibility = View.GONE
-        }
-        val btnClear = createBubbleButton("🧹", Color.parseColor("#3A3A3C")).apply {
-            visibility = View.GONE
-        }
-        val btnStop = createBubbleButton("⏹", Color.parseColor("#FF3B30")).apply {
-            visibility = View.GONE
-        }
+        val (itemColor, btnColor) = createMenuItem("🎨", "Warna", Color.parseColor("#3A3A3C"))
+        val (itemClear, btnClear) = createMenuItem("🧹", "Hapus", Color.parseColor("#3A3A3C"))
+        val (itemStop, btnStop) = createMenuItem("⏹", "Stop", Color.parseColor("#FF3B30"))
 
-        btnCam.setOnClickListener { btnCam.text = onCycleFacecamMode() }
+        val toolItems = listOf(itemCam, itemFlip, itemShape, itemBrush, itemColor, itemClear, itemStop)
+        toolItems.forEach { it.visibility = View.GONE }
+
+        btnCam.setOnClickListener {
+            val (nextIcon, nextLabel) = onCycleFacecamMode()
+            btnCam.text = nextIcon
+            lblCam.text = nextLabel
+        }
         btnFlip.setOnClickListener { onSwitchCamera() }
         btnShape.setOnClickListener { onToggleFacecamShape() }
 
         btnBrush.setOnClickListener {
             toggleBrushMode()
-            btnBrush.alpha = if (isBrushActive) 1.0f else 0.5f
+            itemBrush.alpha = if (isBrushActive) 1.0f else 0.55f
         }
 
         btnColor.setOnClickListener {
@@ -100,14 +113,8 @@ class FloatingOverlayManager(
         btnClear.setOnClickListener { brushView?.clearCanvas() }
         btnStop.setOnClickListener { onStopClicked() }
 
-        container.addView(btnMain)
-        container.addView(btnCam)
-        container.addView(btnFlip)
-        container.addView(btnShape)
-        container.addView(btnBrush)
-        container.addView(btnColor)
-        container.addView(btnClear)
-        container.addView(btnStop)
+        container.addView(itemMain)
+        toolItems.forEach { container.addView(it) }
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -117,8 +124,8 @@ class FloatingOverlayManager(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 30
-            y = 300
+            x = 24
+            y = 260
         }
 
         var initialX = 0
@@ -147,13 +154,7 @@ class FloatingOverlayManager(
                     if (diffX < 15 && diffY < 15) {
                         isExpanded = !isExpanded
                         val vis = if (isExpanded) View.VISIBLE else View.GONE
-                        btnCam.visibility = vis
-                        btnFlip.visibility = vis
-                        btnShape.visibility = vis
-                        btnBrush.visibility = vis
-                        btnColor.visibility = vis
-                        btnClear.visibility = vis
-                        btnStop.visibility = vis
+                        toolItems.forEach { it.visibility = vis }
                     }
                     true
                 }
@@ -165,21 +166,52 @@ class FloatingOverlayManager(
         windowManager.addView(container, params)
     }
 
-    private fun createBubbleButton(label: String, bgColor: Int): TextView {
-        return TextView(context).apply {
-            text = label
-            textSize = 13f
+    private fun createMenuItem(icon: String, labelText: String, bgColor: Int): Pair<LinearLayout, TextView> {
+        val (wrapper, iconBtn, _) = createMenuItemWithLabel(icon, labelText, bgColor)
+        return Pair(wrapper, iconBtn)
+    }
+
+    private fun createMenuItemWithLabel(
+        icon: String,
+        labelText: String,
+        bgColor: Int
+    ): Triple<LinearLayout, TextView, TextView> {
+        val wrapper = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(dpToPx(3), 0, dpToPx(3), 0)
+            }
+        }
+
+        val btnSizePx = dpToPx(config.buttonSizeDp)
+        val iconView = TextView(context).apply {
+            text = icon
+            textSize = (config.buttonSizeDp * 0.34f).coerceIn(11f, 16f)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            val size = 76
-            layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                setMargins(4, 0, 4, 0)
-            }
+            layoutParams = LinearLayout.LayoutParams(btnSizePx, btnSizePx)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(bgColor)
             }
         }
+
+        val labelView = TextView(context).apply {
+            text = labelText
+            textSize = 9f
+            setTextColor(Color.parseColor("#E5E5EA"))
+            gravity = Gravity.CENTER
+            visibility = if (config.showLabels) View.VISIBLE else View.GONE
+            setPadding(0, dpToPx(2), 0, 0)
+        }
+
+        wrapper.addView(iconView)
+        wrapper.addView(labelView)
+        return Triple(wrapper, iconView, labelView)
     }
 
     private fun toggleBrushMode() {

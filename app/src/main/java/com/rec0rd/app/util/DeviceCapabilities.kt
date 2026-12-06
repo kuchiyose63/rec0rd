@@ -1,6 +1,7 @@
 package com.rec0rd.app.util
 
 import android.content.Context
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -34,57 +35,73 @@ object DeviceCapabilities {
     fun getSupportedResolutions(context: Context): List<ResolutionOption> {
         val (rawW, rawH) = getRealScreenSize(context)
         val isPortrait = rawH >= rawW
-        var maxW = align16(rawW)
-        var maxH = align16(rawH)
+        val nativeShort = min(rawW, rawH)
+        val nativeLong = max(rawW, rawH)
+        val aspectRatio = nativeLong.toDouble() / max(1, nativeShort).toDouble()
+
+        var maxShort = align16(nativeShort)
+        var maxLong = align16(nativeLong)
 
         val videoCaps = findAvcVideoCapabilities()
         if (videoCaps != null) {
-            // Sesuaikan jika resolusi layar melebihi batas maksimal hardware encoder HP
             var scale = 1.0
-            while (scale >= 0.35 && !isDimensionSupported(videoCaps, maxW, maxH)) {
+            while (scale >= 0.35 && !isDimensionSupported(videoCaps, maxShort, maxLong)) {
                 scale -= 0.05
-                maxW = align16((rawW * scale).roundToInt())
-                maxH = align16((rawH * scale).roundToInt())
+                maxShort = align16((nativeShort * scale).roundToInt())
+                maxLong = align16((nativeLong * scale).roundToInt())
             }
         }
 
         val options = mutableListOf<ResolutionOption>()
+
+        // 1. Opsi tertinggi sesuai kemampuan maksimal layar & hardware encoder HP
+        val (topW, topH) = orientDimensions(maxShort, maxLong, isPortrait)
         options.add(
             ResolutionOption(
-                label = "Maksimal Perangkat (${maxW}×${maxH})",
-                width = maxW,
-                height = maxH
+                label = "${formatQualityTag(maxShort)} (${topW}×${topH}) • Maks HP",
+                width = topW,
+                height = topH
             )
         )
 
-        val medW = align16((maxW * 0.75).roundToInt())
-        val medH = align16((maxH * 0.75).roundToInt())
-        if (medW != maxW && medH != maxH && min(medW, medH) >= 360) {
-            options.add(
-                ResolutionOption(
-                    label = "Menengah / Seimbang (${medW}×${medH})",
-                    width = medW,
-                    height = medH
+        // 2. Opsi standar di bawah resolusi maksimal HP
+        val standardTiers = listOf(2160, 1440, 1080, 720, 480, 360)
+        for (tier in standardTiers) {
+            if (tier >= maxShort - 40) continue
+
+            val s = align16(tier)
+            val l = align16((tier * aspectRatio).roundToInt())
+            if (min(s, l) < 256) continue
+
+            if (videoCaps == null || isDimensionSupported(videoCaps, s, l)) {
+                val (w, h) = orientDimensions(s, l, isPortrait)
+                options.add(
+                    ResolutionOption(
+                        label = "${formatQualityTag(tier)} (${w}×${h})",
+                        width = w,
+                        height = h
+                    )
                 )
-            )
+            }
         }
 
-        val lowW = align16((maxW * 0.50).roundToInt())
-        val lowH = align16((maxH * 0.50).roundToInt())
-        if (lowW != medW && lowH != medH && min(lowW, lowH) >= 256) {
-            options.add(
-                ResolutionOption(
-                    label = "Hemat / Game Berat (${lowW}×${lowH})",
-                    width = lowW,
-                    height = lowH
-                )
-            )
-        }
+        return options
+    }
 
-        // Pastikan orientasi konsisten dengan layar saat ini
-        return if (isPortrait) options else options.map {
-            it.copy(width = max(it.width, it.height), height = min(it.width, it.height))
+    private fun formatQualityTag(shortSidePx: Int): String {
+        return when {
+            shortSidePx >= 2160 -> "2160p 4K"
+            shortSidePx >= 1440 -> "1440p 2K"
+            shortSidePx >= 1200 -> "${shortSidePx}p 1.5K"
+            shortSidePx >= 1080 -> "1080p FHD"
+            shortSidePx >= 720 -> "720p HD"
+            shortSidePx >= 480 -> "480p SD"
+            else -> "${shortSidePx}p"
         }
+    }
+
+    private fun orientDimensions(shortSide: Int, longSide: Int, isPortrait: Boolean): Pair<Int, Int> {
+        return if (isPortrait) Pair(shortSide, longSide) else Pair(longSide, shortSide)
     }
 
     fun getSupportedFpsOptions(context: Context, width: Int, height: Int): List<Int> {
@@ -135,14 +152,14 @@ object DeviceCapabilities {
     }
 
     private fun isDimensionSupported(
-        caps: android.media.MediaCodecInfo.VideoCapabilities,
+        caps: MediaCodecInfo.VideoCapabilities,
         w: Int,
         h: Int
     ): Boolean {
         return caps.isSizeSupported(w, h) || caps.isSizeSupported(h, w)
     }
 
-    private fun findAvcVideoCapabilities(): android.media.MediaCodecInfo.VideoCapabilities? {
+    private fun findAvcVideoCapabilities(): MediaCodecInfo.VideoCapabilities? {
         return try {
             val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
             for (info in codecList.codecInfos) {

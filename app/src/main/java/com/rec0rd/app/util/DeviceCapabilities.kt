@@ -7,6 +7,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -32,52 +33,64 @@ object DeviceCapabilities {
         }
     }
 
+    private fun getPhysicalPanelSize(context: Context): Pair<Int, Int> {
+        val (logicalW, logicalH) = getRealScreenSize(context)
+        return try {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                context.display?.mode
+            } else {
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay?.mode
+            }
+            if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                val isPortrait = logicalH >= logicalW
+                val pShort = min(mode.physicalWidth, mode.physicalHeight)
+                val pLong = max(mode.physicalWidth, mode.physicalHeight)
+                if (isPortrait) Pair(pShort, pLong) else Pair(pLong, pShort)
+            } else {
+                Pair(logicalW, logicalH)
+            }
+        } catch (_: Exception) {
+            Pair(logicalW, logicalH)
+        }
+    }
+
     fun getSupportedResolutions(context: Context): List<ResolutionOption> {
-        val (rawW, rawH) = getRealScreenSize(context)
-        val isPortrait = rawH >= rawW
-        val nativeShort = min(rawW, rawH)
-        val nativeLong = max(rawW, rawH)
+        val (panelW, panelH) = getPhysicalPanelSize(context)
+        val isPortrait = panelH >= panelW
+        val nativeShort = min(panelW, panelH)
+        val nativeLong = max(panelW, panelH)
         val aspectRatio = nativeLong.toDouble() / max(1, nativeShort).toDouble()
 
-        var maxShort = align16(nativeShort)
-        var maxLong = align16(nativeLong)
+        val alignedNativeShort = align16(nativeShort)
+        val alignedNativeLong = align16(nativeLong)
 
         val videoCaps = findAvcVideoCapabilities()
-        if (videoCaps != null) {
-            var scale = 1.0
-            while (scale >= 0.35 && !isDimensionSupported(videoCaps, maxShort, maxLong)) {
-                scale -= 0.05
-                maxShort = align16((nativeShort * scale).roundToInt())
-                maxLong = align16((nativeLong * scale).roundToInt())
-            }
-        }
-
         val options = mutableListOf<ResolutionOption>()
+        val addedShorts = mutableSetOf<Int>()
 
-        // 1. Opsi tertinggi sesuai kemampuan maksimal layar & hardware encoder HP
-        val (topW, topH) = orientDimensions(maxShort, maxLong, isPortrait)
-        options.add(
-            ResolutionOption(
-                label = "${formatQualityTag(maxShort)} (${topW}×${topH}) • Maks HP",
-                width = topW,
-                height = topH
-            )
-        )
+        // Tentukan batas atas: minimal 1080p (jika encoder sanggup) atau resolusi fisik HP jika lebih tinggi
+        val ceilingShort = max(alignedNativeShort, 1080)
+        val standardTiers = listOf(2160, 1440, 1220, 1080, 720, 480)
 
-        // 2. Opsi standar di bawah resolusi maksimal HP
-        val standardTiers = listOf(2160, 1440, 1080, 720, 480, 360)
         for (tier in standardTiers) {
-            if (tier >= maxShort - 40) continue
+            if (tier > ceilingShort + 32) continue
 
             val s = align16(tier)
             val l = align16((tier * aspectRatio).roundToInt())
-            if (min(s, l) < 256) continue
+            if (min(s, l) < 256 || !addedShorts.add(s)) continue
 
             if (videoCaps == null || isDimensionSupported(videoCaps, s, l)) {
                 val (w, h) = orientDimensions(s, l, isPortrait)
+                val note = when {
+                    abs(s - alignedNativeShort) <= 16 -> " • Layar Asli HP"
+                    s > alignedNativeShort -> " • Upscale Tajam"
+                    else -> ""
+                }
                 options.add(
                     ResolutionOption(
-                        label = "${formatQualityTag(tier)} (${w}×${h})",
+                        label = "${formatQualityTag(tier)} (${w}×${h})$note",
                         width = w,
                         height = h
                     )
@@ -85,7 +98,28 @@ object DeviceCapabilities {
             }
         }
 
-        return options
+        // Pastikan resolusi asli HP selalu masuk jika ukurannya unik (misal 1220p / 900p)
+        if (addedShorts.none { abs(it - alignedNativeShort) <= 16 }) {
+            if (videoCaps == null || isDimensionSupported(videoCaps, alignedNativeShort, alignedNativeLong)) {
+                val (w, h) = orientDimensions(alignedNativeShort, alignedNativeLong, isPortrait)
+                options.add(
+                    ResolutionOption(
+                        label = "${formatQualityTag(alignedNativeShort)} (${w}×${h}) • Layar Asli HP",
+                        width = w,
+                        height = h
+                    )
+                )
+            }
+        }
+
+        // Urutkan dari resolusi terbesar ke terkecil
+        val sorted = options.sortedByDescending { min(it.width, it.height) }
+        return if (sorted.isNotEmpty()) {
+            sorted
+        } else {
+            val (fallbackW, fallbackH) = orientDimensions(alignedNativeShort, alignedNativeLong, isPortrait)
+            listOf(ResolutionOption("Default (${fallbackW}×${fallbackH})", fallbackW, fallbackH))
+        }
     }
 
     private fun formatQualityTag(shortSidePx: Int): String {

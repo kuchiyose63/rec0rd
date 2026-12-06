@@ -18,27 +18,37 @@ data class VersionEntry(
 
 object AppChangelog {
 
-    const val CURRENT_VERSION = "v1.3"
+    const val CURRENT_VERSION = "v1.4"
 
     val history = listOf(
         VersionEntry(
+            version = "v1.4",
+            date = "06 Des 2026",
+            title = "Studio Vocal Mic, Smooth Pitch Shifter & Cutout Halus",
+            changes = listOf(
+                "Studio Vocal DSP Chain pada mikrofon (High-Pass 85Hz, Noise Gate, 3-Band EQ, Compressor & Limiter) agar suara terdengar jernih seperti sudah diedit.",
+                "Auto-Balance volume audio game saat komentar mikrofon aktif agar suara vokal tetap jelas di depan.",
+                "Perbaikan efek suara (Imut, Deep Bass, Robot) dengan Phase-Locked Dual-Tap Pitch Shifter dan timestamp sampel PCM agar tidak putus-putus.",
+                "Pengembalian opsi 1080p FHD (Upscale Tajam) pada layar 720p dengan encoder 1080p.",
+                "Penyempurnaan Auto Cutout Facecam dengan blur tepi 2-arah serta pudaran halus di sisi bawah, kiri, dan kanan."
+            )
+        ),
+        VersionEntry(
             version = "v1.3",
             date = "06 Des 2026",
-            title = "Standar Resolusi Adaptif, Smooth Cutout & Changelog",
+            title = "Standar Resolusi Adaptif & Changelog In-App",
             changes = listOf(
-                "Format resolusi standar (4K, 2K, 1.5K, 1080p FHD, 720p HD, 480p SD) otomatis menyesuaikan batas hardware tiap HP.",
-                "Penghalusan tepi Auto Cutout Facecam (feathering rambut/bahu, anti-flicker, peredam halo latar, dan gradasi pudar bawah).",
+                "Format resolusi standar (4K, 2K, 1.5K, 1080p FHD, 720p HD, 480p SD) otomatis menyesuaikan perangkat.",
                 "Penambahan menu Riwayat Versi & Changelog langsung di dalam aplikasi."
             )
         ),
         VersionEntry(
             version = "v1.2",
             date = "06 Des 2026",
-            title = "Facecam Menyatu Latar, Perbaikan A/V & Anti-Lag",
+            title = "Facecam Menyatu Latar, Perbaikan Durasi & Anti-Lag",
             changes = listOf(
                 "Facecam kamera asli mode Frameless (kotak tumpul/lingkaran) dan Auto Cutout (tanpa background).",
                 "Perbaikan bug durasi video 151 jam dengan normalisasi timestamp PTS mulai dari 0 detik.",
-                "Perbaikan jalur audio internal + mikrofon dan efek suara pitch shifter yang lebih halus.",
                 "Pengaturan lengkap Floating Menu (ukuran, transparansi, label fungsi) & tombol hapus langsung di galeri."
             )
         ),

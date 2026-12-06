@@ -1,6 +1,8 @@
 name: Build rec0rd! APK
 
 on:
+  push:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -16,12 +18,9 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Fix Folder, Whitespace & Gradle Configs
+      - name: Clean & Generate Complete rec0rd! Engine
         run: |
-          if [ -d "rec0rd/app" ]; then
-            cp -rn rec0rd/app/* app/ || true
-          fi
-
+          rm -rf rec0rd
           find app -depth -name "*[[:space:]]*" -exec bash -c '
             for f; do
               clean="$(echo "$f" | tr -d "\r\n" | sed "s/[[:space:]]*$//")"
@@ -57,7 +56,12 @@ jobs:
           }
           EOF
 
-          mkdir -p app
+          mkdir -p app/src/main/java/com/rec0rd/app/engine/audio
+          mkdir -p app/src/main/java/com/rec0rd/app/engine/video
+          mkdir -p app/src/main/java/com/rec0rd/app/overlay
+          mkdir -p app/src/main/java/com/rec0rd/app/service
+          mkdir -p app/src/main/java/com/rec0rd/app/ui/home
+
           cat << 'EOF' > app/build.gradle.kts
           plugins {
               id("com.android.application")
@@ -73,7 +77,7 @@ jobs:
                   minSdk = 29
                   targetSdk = 35
                   versionCode = 1
-                  versionName = "1.0-alpha"
+                  versionName = "1.0"
               }
 
               buildTypes {
@@ -103,6 +107,1807 @@ jobs:
               implementation("androidx.camera:camera-camera2:$cameraxVersion")
               implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
               implementation("androidx.camera:camera-view:$cameraxVersion")
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="rec0rd!"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".ui.home.MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".service.RecordService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection|camera|microphone" />
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/rec0rd/app/engine/audio/AudioMixerEngine.kt
+          package com.rec0rd.app.engine.audio
+
+          import android.annotation.SuppressLint
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioPlaybackCaptureConfiguration
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.media.audiofx.NoiseSuppressor
+          import android.media.projection.MediaProjection
+          import kotlin.math.abs
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.sin
+
+          enum class AudioMode {
+              INTERNAL_AND_MIC,
+              INTERNAL_ONLY,
+              MIC_ONLY,
+              MUTE
+          }
+
+          enum class VoiceEffect {
+              NORMAL,
+              CAT_HIGH,
+              DEEP_BASS,
+              ROBOT
+          }
+
+          class AudioMixerEngine(
+              private val mediaProjection: MediaProjection,
+              private val audioMode: AudioMode,
+              private val voiceEffect: VoiceEffect = VoiceEffect.NORMAL,
+              private val onMicAmplitude: (Float) -> Unit = {},
+              private val onPcmDataReady: (ByteArray, Int) -> Unit
+          ) {
+              private var internalRecord: AudioRecord? = null
+              private var micRecord: AudioRecord? = null
+              private var noiseSuppressor: NoiseSuppressor? = null
+              private var captureThread: Thread? = null
+              private var robotPhase = 0.0
+
+              @Volatile
+              private var isRunning = false
+
+              companion object {
+                  const val SAMPLE_RATE = 44100
+                  const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
+                  const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
+              }
+
+              @SuppressLint("MissingPermission")
+              fun start() {
+                  if (audioMode == AudioMode.MUTE) return
+
+                  val minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
+                  val bufferSize = max(minBufferSize * 2, 4096)
+
+                  val format = AudioFormat.Builder()
+                      .setEncoding(AUDIO_FORMAT)
+                      .setSampleRate(SAMPLE_RATE)
+                      .setChannelMask(CHANNEL_CONFIG)
+                      .build()
+
+                  if (audioMode == AudioMode.INTERNAL_AND_MIC || audioMode == AudioMode.INTERNAL_ONLY) {
+                      val captureConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+                          .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                          .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                          .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                          .build()
+
+                      internalRecord = AudioRecord.Builder()
+                          .setAudioPlaybackCaptureConfig(captureConfig)
+                          .setAudioFormat(format)
+                          .setBufferSizeInBytes(bufferSize)
+                          .build()
+                  }
+
+                  if (audioMode == AudioMode.INTERNAL_AND_MIC || audioMode == AudioMode.MIC_ONLY) {
+                      micRecord = AudioRecord(
+                          MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                          SAMPLE_RATE,
+                          CHANNEL_CONFIG,
+                          AUDIO_FORMAT,
+                          bufferSize
+                      )
+
+                      micRecord?.audioSessionId?.let { sessionId ->
+                          if (NoiseSuppressor.isAvailable()) {
+                              noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply {
+                                  enabled = true
+                              }
+                          }
+                      }
+                  }
+
+                  isRunning = true
+                  internalRecord?.startRecording()
+                  micRecord?.startRecording()
+
+                  captureThread = Thread {
+                      val internalBuf = ByteArray(2048)
+                      val micBuf = ByteArray(2048)
+                      val fxMicBuf = ByteArray(2048)
+                      val mixedBuf = ByteArray(2048)
+
+                      while (isRunning) {
+                          val readInternal = internalRecord?.read(internalBuf, 0, internalBuf.size) ?: 0
+                          val readMic = micRecord?.read(micBuf, 0, micBuf.size) ?: 0
+
+                          if (readMic > 0) {
+                              val amp = calculateAmplitude(micBuf, readMic)
+                              onMicAmplitude(amp)
+                              applyVoiceEffect(micBuf, fxMicBuf, readMic)
+                          } else {
+                              onMicAmplitude(0f)
+                          }
+
+                          when (audioMode) {
+                              AudioMode.INTERNAL_ONLY -> {
+                                  if (readInternal > 0) onPcmDataReady(internalBuf, readInternal)
+                              }
+                              AudioMode.MIC_ONLY -> {
+                                  if (readMic > 0) onPcmDataReady(fxMicBuf, readMic)
+                              }
+                              AudioMode.INTERNAL_AND_MIC -> {
+                                  val validBytes = max(readInternal, readMic)
+                                  if (validBytes > 0) {
+                                      mixPcm16(
+                                          internalBuf,
+                                          if (readInternal > 0) readInternal else 0,
+                                          fxMicBuf,
+                                          if (readMic > 0) readMic else 0,
+                                          mixedBuf,
+                                          validBytes
+                                      )
+                                      onPcmDataReady(mixedBuf, validBytes)
+                                  }
+                              }
+                              AudioMode.MUTE -> Unit
+                          }
+                      }
+                  }.apply {
+                      priority = Thread.MAX_PRIORITY
+                      start()
+                  }
+              }
+
+              private fun calculateAmplitude(buf: ByteArray, length: Int): Float {
+                  var maxVal = 0
+                  var i = 0
+                  while (i + 1 < length) {
+                      val sample = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
+                      val absSample = abs(sample)
+                      if (absSample > maxVal) maxVal = absSample
+                      i += 2
+                  }
+                  return min(1f, maxVal / 12000f)
+              }
+
+              private fun applyVoiceEffect(inBuf: ByteArray, outBuf: ByteArray, length: Int) {
+                  if (voiceEffect == VoiceEffect.NORMAL) {
+                      System.arraycopy(inBuf, 0, outBuf, 0, length)
+                      return
+                  }
+                  val sampleCount = length / 2
+                  val pitchRatio = when (voiceEffect) {
+                      VoiceEffect.CAT_HIGH -> 1.45f
+                      VoiceEffect.DEEP_BASS -> 0.72f
+                      else -> 1.0f
+                  }
+
+                  for (idx in 0 until sampleCount) {
+                      val srcIdx = if (voiceEffect == VoiceEffect.ROBOT) {
+                          idx
+                      } else {
+                          ((idx * pitchRatio).toInt()) % max(1, sampleCount)
+                      }
+                      val bytePos = srcIdx * 2
+                      var sample = ((inBuf[bytePos + 1].toInt() shl 8) or (inBuf[bytePos].toInt() and 0xFF)).toShort().toInt()
+
+                      if (voiceEffect == VoiceEffect.ROBOT) {
+                          val mod = sin(robotPhase)
+                          robotPhase += 0.08
+                          if (robotPhase > 6.28318) robotPhase -= 6.28318
+                          sample = (sample * mod).toInt()
+                      }
+
+                      val clamped = max(-32768, min(32767, sample))
+                      outBuf[idx * 2] = (clamped and 0xFF).toByte()
+                      outBuf[idx * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
+                  }
+              }
+
+              private fun mixPcm16(
+                  bufA: ByteArray,
+                  lenA: Int,
+                  bufB: ByteArray,
+                  lenB: Int,
+                  outBuf: ByteArray,
+                  length: Int
+              ) {
+                  var i = 0
+                  while (i + 1 < length) {
+                      val sampleA = if (i + 1 < lenA) {
+                          ((bufA[i + 1].toInt() shl 8) or (bufA[i].toInt() and 0xFF)).toShort().toInt()
+                      } else 0
+
+                      val sampleB = if (i + 1 < lenB) {
+                          ((bufB[i + 1].toInt() shl 8) or (bufB[i].toInt() and 0xFF)).toShort().toInt()
+                      } else 0
+
+                      val mixed = max(-32768, min(32767, sampleA + sampleB))
+                      outBuf[i] = (mixed and 0xFF).toByte()
+                      outBuf[i + 1] = ((mixed shr 8) and 0xFF).toByte()
+                      i += 2
+                  }
+              }
+
+              fun stop() {
+                  isRunning = false
+                  try {
+                      captureThread?.join(500)
+                  } catch (_: Exception) {}
+
+                  try {
+                      noiseSuppressor?.release()
+                      internalRecord?.stop()
+                      internalRecord?.release()
+                      micRecord?.stop()
+                      micRecord?.release()
+                  } catch (_: Exception) {}
+
+                  noiseSuppressor = null
+                  internalRecord = null
+                  micRecord = null
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/rec0rd/app/engine/video/ScreenAvEncoder.kt
+          package com.rec0rd.app.engine.video
+
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.MediaCodec
+          import android.media.MediaCodecInfo
+          import android.media.MediaFormat
+          import android.media.MediaMuxer
+          import android.media.projection.MediaProjection
+          import android.view.Surface
+          import com.rec0rd.app.engine.audio.AudioMixerEngine
+          import com.rec0rd.app.engine.audio.AudioMode
+          import com.rec0rd.app.engine.audio.VoiceEffect
+          import java.io.FileDescriptor
+
+          class ScreenAvEncoder(
+              private val width: Int,
+              private val height: Int,
+              private val density: Int,
+              private val fps: Int,
+              private val bitrate: Int,
+              private val audioMode: AudioMode,
+              private val voiceEffect: VoiceEffect,
+              private val outputFd: FileDescriptor,
+              private val mediaProjection: MediaProjection,
+              private val onMicAmplitude: (Float) -> Unit = {}
+          ) {
+              private var videoEncoder: MediaCodec? = null
+              private var audioEncoder: MediaCodec? = null
+              private var mediaMuxer: MediaMuxer? = null
+              private var inputSurface: Surface? = null
+              private var virtualDisplay: VirtualDisplay? = null
+              private var audioMixer: AudioMixerEngine? = null
+
+              private var videoTrackIndex = -1
+              private var audioTrackIndex = -1
+              private var muxerStarted = false
+
+              @Volatile
+              private var isEncoding = false
+              private var videoDrainThread: Thread? = null
+              private var audioDrainThread: Thread? = null
+              private val muxerLock = Any()
+              private var startTimeNs = 0L
+
+              private val hasAudio: Boolean
+                  get() = audioMode != AudioMode.MUTE
+
+              fun start() {
+                  startTimeNs = System.nanoTime()
+                  mediaMuxer = MediaMuxer(outputFd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+                  setupVideoEncoder()
+                  if (hasAudio) {
+                      setupAudioEncoder()
+                  }
+
+                  isEncoding = true
+
+                  videoDrainThread = Thread { drainVideoEncoder() }.apply { start() }
+
+                  if (hasAudio) {
+                      audioDrainThread = Thread { drainAudioEncoder() }.apply { start() }
+                      audioMixer = AudioMixerEngine(
+                          mediaProjection = mediaProjection,
+                          audioMode = audioMode,
+                          voiceEffect = voiceEffect,
+                          onMicAmplitude = onMicAmplitude
+                      ) { pcmData, length ->
+                          feedAudioPcm(pcmData, length)
+                      }.also { it.start() }
+                  }
+
+                  virtualDisplay = mediaProjection.createVirtualDisplay(
+                      "rec0rd_av_display",
+                      width,
+                      height,
+                      density,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      inputSurface,
+                      null,
+                      null
+                  )
+              }
+
+              private fun setupVideoEncoder() {
+                  val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                      setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                      setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                      setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                      setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                  }
+
+                  videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
+                      configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                      inputSurface = createInputSurface()
+                      start()
+                  }
+              }
+
+              private fun setupAudioEncoder() {
+                  val format = MediaFormat.createAudioFormat(
+                      MediaFormat.MIMETYPE_AUDIO_AAC,
+                      AudioMixerEngine.SAMPLE_RATE,
+                      1
+                  ).apply {
+                      setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                      setInteger(MediaFormat.KEY_BIT_RATE, 128000)
+                      setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8192)
+                  }
+
+                  audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                      configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                      start()
+                  }
+              }
+
+              private fun feedAudioPcm(pcmData: ByteArray, length: Int) {
+                  if (!isEncoding) return
+                  val encoder = audioEncoder ?: return
+                  try {
+                      val inputIndex = encoder.dequeueInputBuffer(10000)
+                      if (inputIndex >= 0) {
+                          val inputBuffer = encoder.getInputBuffer(inputIndex) ?: return
+                          inputBuffer.clear()
+                          inputBuffer.put(pcmData, 0, length)
+                          val ptsUs = (System.nanoTime() - startTimeNs) / 1000L
+                          encoder.queueInputBuffer(inputIndex, 0, length, ptsUs, 0)
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun drainVideoEncoder() {
+                  val encoder = videoEncoder ?: return
+                  val bufferInfo = MediaCodec.BufferInfo()
+
+                  while (isEncoding) {
+                      val outputIndex = try {
+                          encoder.dequeueOutputBuffer(bufferInfo, 10000)
+                      } catch (_: Exception) {
+                          break
+                      }
+
+                      if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                          synchronized(muxerLock) {
+                              if (videoTrackIndex == -1) {
+                                  videoTrackIndex = mediaMuxer?.addTrack(encoder.outputFormat) ?: -1
+                                  checkStartMuxer()
+                              }
+                          }
+                      } else if (outputIndex >= 0) {
+                          val encodedData = encoder.getOutputBuffer(outputIndex)
+                          if (encodedData != null && bufferInfo.size > 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                              synchronized(muxerLock) {
+                                  if (muxerStarted && videoTrackIndex != -1) {
+                                      encodedData.position(bufferInfo.offset)
+                                      encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                                      mediaMuxer?.writeSampleData(videoTrackIndex, encodedData, bufferInfo)
+                                  }
+                              }
+                          }
+                          encoder.releaseOutputBuffer(outputIndex, false)
+                      }
+                  }
+              }
+
+              private fun drainAudioEncoder() {
+                  val encoder = audioEncoder ?: return
+                  val bufferInfo = MediaCodec.BufferInfo()
+
+                  while (isEncoding) {
+                      val outputIndex = try {
+                          encoder.dequeueOutputBuffer(bufferInfo, 10000)
+                      } catch (_: Exception) {
+                          break
+                      }
+
+                      if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                          synchronized(muxerLock) {
+                              if (audioTrackIndex == -1) {
+                                  audioTrackIndex = mediaMuxer?.addTrack(encoder.outputFormat) ?: -1
+                                  checkStartMuxer()
+                              }
+                          }
+                      } else if (outputIndex >= 0) {
+                          val encodedData = encoder.getOutputBuffer(outputIndex)
+                          if (encodedData != null && bufferInfo.size > 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                              synchronized(muxerLock) {
+                                  if (muxerStarted && audioTrackIndex != -1) {
+                                      encodedData.position(bufferInfo.offset)
+                                      encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                                      mediaMuxer?.writeSampleData(audioTrackIndex, encodedData, bufferInfo)
+                                  }
+                              }
+                          }
+                          encoder.releaseOutputBuffer(outputIndex, false)
+                      }
+                  }
+              }
+
+              private fun checkStartMuxer() {
+                  val videoReady = videoTrackIndex != -1
+                  val audioReady = !hasAudio || audioTrackIndex != -1
+                  if (videoReady && audioReady && !muxerStarted) {
+                      mediaMuxer?.start()
+                      muxerStarted = true
+                  }
+              }
+
+              fun stop() {
+                  if (!isEncoding) return
+                  isEncoding = false
+
+                  audioMixer?.stop()
+                  audioMixer = null
+
+                  try {
+                      videoDrainThread?.join(500)
+                      audioDrainThread?.join(500)
+                  } catch (_: Exception) {}
+
+                  try {
+                      virtualDisplay?.release()
+                      videoEncoder?.stop()
+                      videoEncoder?.release()
+                      audioEncoder?.stop()
+                      audioEncoder?.release()
+                      if (muxerStarted) {
+                          mediaMuxer?.stop()
+                      }
+                      mediaMuxer?.release()
+                  } catch (_: Exception) {}
+
+                  muxerStarted = false
+                  videoTrackIndex = -1
+                  audioTrackIndex = -1
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/rec0rd/app/overlay/BrushOverlayView.kt
+          package com.rec0rd.app.overlay
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.view.MotionEvent
+          import android.view.View
+
+          class BrushOverlayView(context: Context) : View(context) {
+
+              private val paths = mutableListOf<Pair<Path, Paint>>()
+              private var currentPath = Path()
+              private var currentColor = Color.parseColor("#FF3B30")
+              private var strokeWidth = 10f
+
+              private fun createPaint(): Paint {
+                  return Paint().apply {
+                      color = currentColor
+                      isAntiAlias = true
+                      strokeWidth = this@BrushOverlayView.strokeWidth
+                      style = Paint.Style.STROKE
+                      strokeJoin = Paint.Join.ROUND
+                      strokeCap = Paint.Cap.ROUND
+                  }
+              }
+
+              fun setBrushColor(color: Int) {
+                  currentColor = color
+              }
+
+              fun clearCanvas() {
+                  paths.clear()
+                  currentPath.reset()
+                  invalidate()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  for ((path, paint) in paths) {
+                      canvas.drawPath(path, paint)
+                  }
+                  canvas.drawPath(currentPath, createPaint())
+              }
+
+              override fun onTouchEvent(event: MotionEvent): Boolean {
+                  val x = event.x
+                  val y = event.y
+
+                  when (event.action) {
+                      MotionEvent.ACTION_DOWN -> {
+                          currentPath = Path()
+                          currentPath.moveTo(x, y)
+                          invalidate()
+                          return true
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          currentPath.lineTo(x, y)
+                          invalidate()
+                          return true
+                      }
+                      MotionEvent.ACTION_UP -> {
+                          paths.add(Pair(currentPath, createPaint()))
+                          currentPath = Path()
+                          invalidate()
+                          return true
+                      }
+                  }
+                  return false
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/rec0rd/app/overlay/CatAvatarView.kt
+          package com.rec0rd.app.overlay
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.LinearGradient
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.view.View
+
+          class CatAvatarView(context: Context) : View(context) {
+
+              private var mouthOpenRatio = 0f
+              private var headBounce = 0f
+
+              private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val furPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#D9822B") }
+              private val darkFurPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#8C4A12") }
+              private val innerEarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFB6C1") }
+              private val headsetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.parseColor("#1E1E24")
+                  style = Paint.Style.STROKE
+                  strokeWidth = 14f
+              }
+              private val neonBluePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.parseColor("#00E5FF")
+                  style = Paint.Style.STROKE
+                  strokeWidth = 4f
+              }
+              private val glassesPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.parseColor("#222222")
+                  style = Paint.Style.STROKE
+                  strokeWidth = 5f
+              }
+              private val lensPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.parseColor("#66111111")
+                  style = Paint.Style.FILL
+              }
+              private val mouthPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#4A0E17") }
+              private val tonguePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF6B81") }
+              private val toothPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+              private val whiskerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.WHITE
+                  strokeWidth = 3f
+              }
+
+              fun updateAmplitude(amplitude: Float) {
+                  // Smooth transisi mulut membuka-tutup
+                  mouthOpenRatio = mouthOpenRatio * 0.4f + amplitude * 0.6f
+                  headBounce = mouthOpenRatio * 10f
+                  postInvalidate()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val cx = w / 2f
+                  val cy = h / 2f
+
+                  // Background gaming neon ungu-biru
+                  bgPaint.shader = LinearGradient(
+                      0f, 0f, w, h,
+                      Color.parseColor("#2A0845"),
+                      Color.parseColor("#0F2027"),
+                      Shader.TileMode.CLAMP
+                  )
+                  canvas.drawRect(0f, 0f, w, h, bgPaint)
+
+                  canvas.save()
+                  canvas.translate(0f, -headBounce)
+
+                  val headR = w * 0.30f
+                  val headY = cy + h * 0.05f
+
+                  // Telinga kiri & kanan
+                  val leftEar = Path().apply {
+                      moveTo(cx - headR * 0.85f, headY - headR * 0.45f)
+                      lineTo(cx - headR * 0.95f, headY - headR * 1.25f)
+                      lineTo(cx - headR * 0.25f, headY - headR * 0.85f)
+                      close()
+                  }
+                  val rightEar = Path().apply {
+                      moveTo(cx + headR * 0.85f, headY - headR * 0.45f)
+                      lineTo(cx + headR * 0.95f, headY - headR * 1.25f)
+                      lineTo(cx + headR * 0.25f, headY - headR * 0.85f)
+                      close()
+                  }
+                  canvas.drawPath(leftEar, furPaint)
+                  canvas.drawPath(rightEar, furPaint)
+
+                  // Dalam telinga pink
+                  val leftInner = Path().apply {
+                      moveTo(cx - headR * 0.78f, headY - headR * 0.52f)
+                      lineTo(cx - headR * 0.85f, headY - headR * 1.08f)
+                      lineTo(cx - headR * 0.35f, headY - headR * 0.82f)
+                      close()
+                  }
+                  val rightInner = Path().apply {
+                      moveTo(cx + headR * 0.78f, headY - headR * 0.52f)
+                      lineTo(cx + headR * 0.85f, headY - headR * 1.08f)
+                      lineTo(cx + headR * 0.35f, headY - headR * 0.82f)
+                      close()
+                  }
+                  canvas.drawPath(leftInner, innerEarPaint)
+                  canvas.drawPath(rightInner, innerEarPaint)
+
+                  // Badan & Kepala Kucing
+                  canvas.drawOval(cx - headR * 0.85f, headY + headR * 0.5f, cx + headR * 0.85f, h * 1.15f, furPaint)
+                  canvas.drawCircle(cx, headY, headR, furPaint)
+
+                  // Garis belang dahi
+                  canvas.drawLine(cx, headY - headR * 0.92f, cx, headY - headR * 0.55f, darkFurPaint)
+                  canvas.drawLine(cx - headR * 0.22f, headY - headR * 0.85f, cx - headR * 0.15f, headY - headR * 0.58f, darkFurPaint)
+                  canvas.drawLine(cx + headR * 0.22f, headY - headR * 0.85f, cx + headR * 0.15f, headY - headR * 0.58f, darkFurPaint)
+
+                  // Headset Gaming + LED Biru
+                  val hsRect = RectF(cx - headR * 1.12f, headY - headR * 1.12f, cx + headR * 1.12f, headY + headR * 0.9f)
+                  canvas.drawArc(hsRect, 185f, 170f, false, headsetPaint)
+                  val earCupPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1E1E24") }
+                  canvas.drawRoundRect(cx - headR * 1.25f, headY - headR * 0.35f, cx - headR * 0.92f, headY + headR * 0.35f, 16f, 16f, earCupPaint)
+                  canvas.drawRoundRect(cx + headR * 0.92f, headY - headR * 0.35f, cx + headR * 1.25f, headY + headR * 0.35f, 16f, 16f, earCupPaint)
+                  canvas.drawRoundRect(cx - headR * 1.20f, headY - headR * 0.28f, cx - headR * 0.97f, headY + headR * 0.28f, 12f, 12f, neonBluePaint)
+                  canvas.drawRoundRect(cx + headR * 0.97f, headY - headR * 0.28f, cx + headR * 1.20f, headY + headR * 0.28f, 12f, 12f, neonBluePaint)
+
+                  // Kacamata Bulat
+                  val eyeOffsetX = headR * 0.38f
+                  val eyeY = headY - headR * 0.12f
+                  val lensR = headR * 0.26f
+                  canvas.drawCircle(cx - eyeOffsetX, eyeY, lensR, lensPaint)
+                  canvas.drawCircle(cx + eyeOffsetX, eyeY, lensR, lensPaint)
+                  canvas.drawCircle(cx - eyeOffsetX, eyeY, lensR, glassesPaint)
+                  canvas.drawCircle(cx + eyeOffsetX, eyeY, lensR, glassesPaint)
+                  canvas.drawLine(cx - eyeOffsetX + lensR, eyeY, cx + eyeOffsetX - lensR, eyeY, glassesPaint)
+
+                  // Hidung
+                  val noseY = headY + headR * 0.18f
+                  val nosePath = Path().apply {
+                      moveTo(cx - 10f, noseY)
+                      lineTo(cx + 10f, noseY)
+                      lineTo(cx, noseY + 10f)
+                      close()
+                  }
+                  canvas.drawPath(nosePath, innerEarPaint)
+
+                  // Mulut Reaktif Suara
+                  val mouthY = noseY + 14f
+                  val openH = 6f + (mouthOpenRatio * headR * 0.42f)
+                  val mouthRect = RectF(cx - headR * 0.28f, mouthY, cx + headR * 0.28f, mouthY + openH)
+                  canvas.drawArc(mouthRect, 0f, 180f, true, mouthPaint)
+
+                  if (mouthOpenRatio > 0.15f) {
+                      // Lidah & taring kecil saat bicara
+                      val tongueRect = RectF(cx - headR * 0.14f, mouthY + openH * 0.45f, cx + headR * 0.14f, mouthY + openH * 0.95f)
+                      canvas.drawOval(tongueRect, tonguePaint)
+                      canvas.drawCircle(cx - headR * 0.16f, mouthY + 4f, 4f, toothPaint)
+                      canvas.drawCircle(cx + headR * 0.16f, mouthY + 4f, 4f, toothPaint)
+                  }
+
+                  // Kumis Kucing
+                  canvas.drawLine(cx - headR * 0.45f, mouthY, cx - headR * 0.95f, mouthY - 8f, whiskerPaint)
+                  canvas.drawLine(cx - headR * 0.45f, mouthY + 8f, cx - headR * 0.95f, mouthY + 12f, whiskerPaint)
+                  canvas.drawLine(cx + headR * 0.45f, mouthY, cx + headR * 0.95f, mouthY - 8f, whiskerPaint)
+                  canvas.drawLine(cx + headR * 0.45f, mouthY + 8f, cx + headR * 0.95f, mouthY + 12f, whiskerPaint)
+
+                  canvas.restore()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/rec0rd/app/overlay/FacecamOverlayManager.kt
+          package com.rec0rd.app.overlay
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.Outline
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewOutlineProvider
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.Preview
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import androidx.lifecycle.LifecycleOwner
+          import kotlin.math.abs
+
+          enum class FacecamMode {
+              OFF,
+              CAT_AVATAR,
+              REAL_CAMERA
+          }
+
+          class FacecamOverlayManager(
+              private val context: Context,
+              private val lifecycleOwner: LifecycleOwner
+          ) {
+              private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private var containerView: FrameLayout? = null
+              private var previewView: PreviewView? = null
+              private var catAvatarView: CatAvatarView? = null
+              private var cameraProvider: ProcessCameraProvider? = null
+
+              var currentMode = FacecamMode.OFF
+                  private set
+              private var isFrontCamera = true
+              private var isCircleShape = false
+              private var sizeIndex = 1
+              private val sizeOptions = listOf(260, 340, 440)
+
+              private val overlayType: Int
+                  get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  } else {
+                      @Suppress("DEPRECATION")
+                      WindowManager.LayoutParams.TYPE_PHONE
+                  }
+
+              @SuppressLint("ClickableViewAccessibility")
+              fun setMode(mode: FacecamMode, hasCameraPerm: Boolean) {
+                  if (mode == FacecamMode.OFF) {
+                      hide()
+                      return
+                  }
+                  if (mode == FacecamMode.REAL_CAMERA && !hasCameraPerm) {
+                      return
+                  }
+
+                  currentMode = mode
+                  ensureContainer()
+
+                  val container = containerView ?: return
+                  container.removeAllViews()
+                  unbindCamera()
+
+                  if (mode == FacecamMode.CAT_AVATAR) {
+                      val catView = CatAvatarView(context).apply {
+                          layoutParams = FrameLayout.LayoutParams(
+                              FrameLayout.LayoutParams.MATCH_PARENT,
+                              FrameLayout.LayoutParams.MATCH_PARENT
+                          )
+                      }
+                      catAvatarView = catView
+                      container.addView(catView)
+                  } else if (mode == FacecamMode.REAL_CAMERA) {
+                      catAvatarView = null
+                      val preview = PreviewView(context).apply {
+                          implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                          scaleType = PreviewView.ScaleType.FILL_CENTER
+                          layoutParams = FrameLayout.LayoutParams(
+                              FrameLayout.LayoutParams.MATCH_PARENT,
+                              FrameLayout.LayoutParams.MATCH_PARENT
+                          )
+                      }
+                      previewView = preview
+                      container.addView(preview)
+                      bindCamera()
+                  }
+              }
+
+              fun updateVoiceAmplitude(amplitude: Float) {
+                  catAvatarView?.updateAmplitude(amplitude)
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              private fun ensureContainer() {
+                  if (containerView != null) return
+
+                  val currentSize = sizeOptions[sizeIndex]
+                  val container = FrameLayout(context).apply {
+                      setBackgroundColor(Color.BLACK)
+                      clipToOutline = true
+                      elevation = 16f
+                      foreground = GradientDrawable().apply {
+                          setStroke(6, Color.WHITE)
+                          if (isCircleShape) {
+                              shape = GradientDrawable.OVAL
+                          } else {
+                              cornerRadius = 36f
+                          }
+                      }
+                  }
+
+                  applyOutlineShape(container)
+
+                  val params = WindowManager.LayoutParams(
+                      currentSize,
+                      currentSize,
+                      overlayType,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.END
+                      x = 40
+                      y = 220
+                  }
+
+                  var initialX = 0
+                  var initialY = 0
+                  var initialTouchX = 0f
+                  var initialTouchY = 0f
+
+                  container.setOnTouchListener { _, event ->
+                      when (event.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              initialX = params.x
+                              initialY = params.y
+                              initialTouchX = event.rawX
+                              initialTouchY = event.rawY
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.x = initialX - (event.rawX - initialTouchX).toInt()
+                              params.y = initialY + (event.rawY - initialTouchY).toInt()
+                              windowManager.updateViewLayout(container, params)
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              val diffX = abs(event.rawX - initialTouchX)
+                              val diffY = abs(event.rawY - initialTouchY)
+                              if (diffX < 15 && diffY < 15) {
+                                  cycleSize()
+                              }
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+
+                  containerView = container
+                  windowManager.addView(container, params)
+              }
+
+              private fun bindCamera() {
+                  val preview = previewView ?: return
+                  val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+
+                  cameraProviderFuture.addListener({
+                      try {
+                          val provider = cameraProviderFuture.get()
+                          cameraProvider = provider
+                          provider.unbindAll()
+
+                          val previewUseCase = Preview.Builder().build().also {
+                              it.setSurfaceProvider(preview.surfaceProvider)
+                          }
+
+                          val selector = if (isFrontCamera) {
+                              CameraSelector.DEFAULT_FRONT_CAMERA
+                          } else {
+                              CameraSelector.DEFAULT_BACK_CAMERA
+                          }
+
+                          provider.bindToLifecycle(lifecycleOwner, selector, previewUseCase)
+                      } catch (e: Exception) {
+                          e.printStackTrace()
+                      }
+                  }, ContextCompat.getMainExecutor(context))
+              }
+
+              private fun unbindCamera() {
+                  try {
+                      cameraProvider?.unbindAll()
+                  } catch (_: Exception) {}
+                  cameraProvider = null
+                  previewView = null
+              }
+
+              fun switchCamera() {
+                  if (currentMode != FacecamMode.REAL_CAMERA) return
+                  isFrontCamera = !isFrontCamera
+                  bindCamera()
+              }
+
+              fun toggleShape() {
+                  if (currentMode == FacecamMode.OFF) return
+                  isCircleShape = !isCircleShape
+                  containerView?.let { container ->
+                      applyOutlineShape(container)
+                      container.foreground = GradientDrawable().apply {
+                          setStroke(6, Color.WHITE)
+                          if (isCircleShape) {
+                              shape = GradientDrawable.OVAL
+                          } else {
+                              cornerRadius = 36f
+                          }
+                      }
+                  }
+              }
+
+              private fun cycleSize() {
+                  val container = containerView ?: return
+                  sizeIndex = (sizeIndex + 1) % sizeOptions.size
+                  val newSize = sizeOptions[sizeIndex]
+                  val params = container.layoutParams as WindowManager.LayoutParams
+                  params.width = newSize
+                  params.height = newSize
+                  windowManager.updateViewLayout(container, params)
+                  container.invalidateOutline()
+              }
+
+              private fun applyOutlineShape(view: View) {
+                  view.outlineProvider = object : ViewOutlineProvider() {
+                      override fun getOutline(v: View, outline: Outline) {
+                          if (isCircleShape) {
+                              outline.setOval(0, 0, v.width, v.height)
+                          } else {
+                              outline.setRoundRect(0, 0, v.width, v.height, 36f)
+                          }
+                      }
+                  }
+              }
+
+              fun hide() {
+                  unbindCamera()
+                  catAvatarView = null
+                  containerView?.let {
+                      try {
+                          windowManager.removeView(it)
+                      } catch (_: Exception) {}
+                  }
+                  containerView = null
+                  currentMode = FacecamMode.OFF
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/rec0rd/app/overlay/FloatingOverlayManager.kt
+          package com.rec0rd.app.overlay
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          class FloatingOverlayManager(
+              private val context: Context,
+              private val onCycleFacecamMode: () -> String,
+              private val onSwitchCamera: () -> Unit,
+              private val onToggleFacecamShape: () -> Unit,
+              private val onStopClicked: () -> Unit
+          ) {
+              private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private var floatingContainer: LinearLayout? = null
+              private var brushView: BrushOverlayView? = null
+              private var isBrushActive = false
+              private var isExpanded = false
+              private var colorIndex = 0
+
+              private val brushColors = listOf(
+                  Color.parseColor("#FF3B30"),
+                  Color.parseColor("#FFCC00"),
+                  Color.parseColor("#34C759"),
+                  Color.parseColor("#007AFF")
+              )
+
+              private val overlayType: Int
+                  get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  } else {
+                      @Suppress("DEPRECATION")
+                      WindowManager.LayoutParams.TYPE_PHONE
+                  }
+
+              @SuppressLint("ClickableViewAccessibility")
+              fun show(initialCamLabel: String = "📷") {
+                  if (floatingContainer != null) return
+
+                  val container = LinearLayout(context).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(14, 10, 14, 10)
+                      background = GradientDrawable().apply {
+                          setColor(Color.parseColor("#CC1C1C1E"))
+                          cornerRadius = 60f
+                      }
+                  }
+
+                  val btnMain = createBubbleButton("REC", Color.parseColor("#FF3B30"))
+                  val btnCam = createBubbleButton(initialCamLabel, Color.parseColor("#3A3A3C")).apply {
+                      visibility = View.GONE
+                  }
+                  val btnFlip = createBubbleButton("🔄", Color.parseColor("#3A3A3C")).apply {
+                      visibility = View.GONE
+                  }
+                  val btnShape = createBubbleButton("🔲", Color.parseColor("#3A3A3C")).apply {
+                      visibility = View.GONE
+                  }
+                  val btnBrush = createBubbleButton("✏️", Color.parseColor("#3A3A3C")).apply {
+                      visibility = View.GONE
+                      alpha = 0.5f
+                  }
+                  val btnColor = createBubbleButton("🎨", Color.parseColor("#3A3A3C")).apply {
+                      visibility = View.GONE
+                  }
+                  val btnClear = createBubbleButton("🧹", Color.parseColor("#3A3A3C")).apply {
+                      visibility = View.GONE
+                  }
+                  val btnStop = createBubbleButton("⏹", Color.parseColor("#FF3B30")).apply {
+                      visibility = View.GONE
+                  }
+
+                  btnCam.setOnClickListener {
+                      btnCam.text = onCycleFacecamMode()
+                  }
+
+                  btnFlip.setOnClickListener {
+                      onSwitchCamera()
+                  }
+
+                  btnShape.setOnClickListener {
+                      onToggleFacecamShape()
+                  }
+
+                  btnBrush.setOnClickListener {
+                      toggleBrushMode()
+                      btnBrush.alpha = if (isBrushActive) 1.0f else 0.5f
+                  }
+
+                  btnColor.setOnClickListener {
+                      colorIndex = (colorIndex + 1) % brushColors.size
+                      val nextColor = brushColors[colorIndex]
+                      brushView?.setBrushColor(nextColor)
+                      (btnColor.background as? GradientDrawable)?.setColor(nextColor)
+                  }
+
+                  btnClear.setOnClickListener {
+                      brushView?.clearCanvas()
+                  }
+
+                  btnStop.setOnClickListener {
+                      onStopClicked()
+                  }
+
+                  container.addView(btnMain)
+                  container.addView(btnCam)
+                  container.addView(btnFlip)
+                  container.addView(btnShape)
+                  container.addView(btnBrush)
+                  container.addView(btnColor)
+                  container.addView(btnClear)
+                  container.addView(btnStop)
+
+                  val params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      overlayType,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = 30
+                      y = 300
+                  }
+
+                  var initialX = 0
+                  var initialY = 0
+                  var initialTouchX = 0f
+                  var initialTouchY = 0f
+
+                  btnMain.setOnTouchListener { _, event ->
+                      when (event.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              initialX = params.x
+                              initialY = params.y
+                              initialTouchX = event.rawX
+                              initialTouchY = event.rawY
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.x = initialX + (event.rawX - initialTouchX).toInt()
+                              params.y = initialY + (event.rawY - initialTouchY).toInt()
+                              windowManager.updateViewLayout(container, params)
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              val diffX = abs(event.rawX - initialTouchX)
+                              val diffY = abs(event.rawY - initialTouchY)
+                              if (diffX < 15 && diffY < 15) {
+                                  isExpanded = !isExpanded
+                                  val vis = if (isExpanded) View.VISIBLE else View.GONE
+                                  btnCam.visibility = vis
+                                  btnFlip.visibility = vis
+                                  btnShape.visibility = vis
+                                  btnBrush.visibility = vis
+                                  btnColor.visibility = vis
+                                  btnClear.visibility = vis
+                                  btnStop.visibility = vis
+                              }
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+
+                  floatingContainer = container
+                  windowManager.addView(container, params)
+              }
+
+              private fun createBubbleButton(label: String, bgColor: Int): TextView {
+                  return TextView(context).apply {
+                      text = label
+                      textSize = 13f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      val size = 76
+                      layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                          setMargins(4, 0, 4, 0)
+                      }
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(bgColor)
+                      }
+                  }
+              }
+
+              private fun toggleBrushMode() {
+                  if (isBrushActive) {
+                      removeBrushView()
+                      isBrushActive = false
+                  } else {
+                      val canvasView = BrushOverlayView(context)
+                      val brushParams = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          overlayType,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                          PixelFormat.TRANSLUCENT
+                      )
+                      windowManager.addView(canvasView, brushParams)
+                      brushView = canvasView
+
+                      floatingContainer?.let { menu ->
+                          val currentParams = menu.layoutParams
+                          windowManager.removeView(menu)
+                          windowManager.addView(menu, currentParams)
+                      }
+                      isBrushActive = true
+                  }
+              }
+
+              private fun removeBrushView() {
+                  brushView?.let {
+                      try {
+                          windowManager.removeView(it)
+                      } catch (_: Exception) {}
+                      brushView = null
+                  }
+              }
+
+              fun hide() {
+                  removeBrushView()
+                  floatingContainer?.let {
+                      try {
+                          windowManager.removeView(it)
+                      } catch (_: Exception) {}
+                      floatingContainer = null
+                  }
+                  isBrushActive = false
+                  isExpanded = false
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/rec0rd/app/service/RecordService.kt
+          package com.rec0rd.app.service
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Environment
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
+          import androidx.core.app.NotificationCompat
+          import androidx.core.content.ContextCompat
+          import androidx.lifecycle.LifecycleService
+          import com.rec0rd.app.engine.audio.AudioMode
+          import com.rec0rd.app.engine.audio.VoiceEffect
+          import com.rec0rd.app.engine.video.ScreenAvEncoder
+          import com.rec0rd.app.overlay.FacecamMode
+          import com.rec0rd.app.overlay.FacecamOverlayManager
+          import com.rec0rd.app.overlay.FloatingOverlayManager
+          import com.rec0rd.app.ui.home.MainActivity
+          import java.io.FileDescriptor
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class RecordService : LifecycleService() {
+
+              private var mediaProjection: MediaProjection? = null
+              private var avEncoder: ScreenAvEncoder? = null
+              private var videoUri: Uri? = null
+              private var overlayManager: FloatingOverlayManager? = null
+              private var facecamManager: FacecamOverlayManager? = null
+
+              companion object {
+                  const val ACTION_START = "ACTION_START"
+                  const val ACTION_STOP = "ACTION_STOP"
+                  const val EXTRA_RESULT_CODE = "EXTRA_RESULT_CODE"
+                  const val EXTRA_DATA = "EXTRA_DATA"
+                  const val EXTRA_AUDIO_MODE = "EXTRA_AUDIO_MODE"
+                  const val EXTRA_VOICE_EFFECT = "EXTRA_VOICE_EFFECT"
+                  const val EXTRA_FACECAM_MODE = "EXTRA_FACECAM_MODE"
+                  const val CHANNEL_ID = "rec0rd_channel"
+                  const val NOTIFICATION_ID = 1001
+                  var isRecording = false
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  super.onStartCommand(intent, flags, startId)
+                  when (intent?.action) {
+                      ACTION_START -> {
+                          val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                          val audioMode = AudioMode.valueOf(intent.getStringExtra(EXTRA_AUDIO_MODE) ?: AudioMode.INTERNAL_AND_MIC.name)
+                          val voiceEffect = VoiceEffect.valueOf(intent.getStringExtra(EXTRA_VOICE_EFFECT) ?: VoiceEffect.NORMAL.name)
+                          val facecamMode = FacecamMode.valueOf(intent.getStringExtra(EXTRA_FACECAM_MODE) ?: FacecamMode.OFF.name)
+
+                          val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                              intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+                          } else {
+                              @Suppress("DEPRECATION")
+                              intent.getParcelableExtra(EXTRA_DATA)
+                          }
+
+                          if (resultCode == Activity.RESULT_OK && data != null) {
+                              startAsForeground()
+                              startRecording(resultCode, data, audioMode, voiceEffect, facecamMode)
+                          }
+                      }
+                      ACTION_STOP -> {
+                          stopRecording()
+                          stopSelf()
+                      }
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun startAsForeground() {
+                  val notification = createNotification()
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      var serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                          serviceTypes = serviceTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                      }
+                      startForeground(NOTIFICATION_ID, notification, serviceTypes)
+                  } else {
+                      startForeground(NOTIFICATION_ID, notification)
+                  }
+              }
+
+              private fun startRecording(
+                  resultCode: Int,
+                  data: Intent,
+                  audioMode: AudioMode,
+                  voiceEffect: VoiceEffect,
+                  initialFacecamMode: FacecamMode
+              ) {
+                  val windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  val metrics = DisplayMetrics()
+                  @Suppress("DEPRECATION")
+                  windowManager.defaultDisplay.getRealMetrics(metrics)
+
+                  val width = (metrics.widthPixels / 2) * 2
+                  val height = (metrics.heightPixels / 2) * 2
+                  val density = metrics.densityDpi
+
+                  val fileDescriptor = createVideoFileDescriptor() ?: return
+
+                  val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val projection = projectionManager.getMediaProjection(resultCode, data) ?: return
+                  mediaProjection = projection
+
+                  projection.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          super.onStop()
+                          stopRecording()
+                          stopSelf()
+                      }
+                  }, null)
+
+                  avEncoder = ScreenAvEncoder(
+                      width = width,
+                      height = height,
+                      density = density,
+                      fps = 60,
+                      bitrate = 12 * 1000 * 1000,
+                      audioMode = audioMode,
+                      voiceEffect = voiceEffect,
+                      outputFd = fileDescriptor,
+                      mediaProjection = projection,
+                      onMicAmplitude = { amp ->
+                          facecamManager?.updateVoiceAmplitude(amp)
+                      }
+                  ).also { it.start() }
+
+                  isRecording = true
+
+                  if (Settings.canDrawOverlays(this)) {
+                      val hasCameraPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                      facecamManager = FacecamOverlayManager(this, this).apply {
+                          setMode(initialFacecamMode, hasCameraPerm)
+                      }
+
+                      val initialLabel = when (initialFacecamMode) {
+                          FacecamMode.CAT_AVATAR -> "🐱"
+                          FacecamMode.REAL_CAMERA -> "📹"
+                          FacecamMode.OFF -> "📷"
+                      }
+
+                      overlayManager = FloatingOverlayManager(
+                          context = this,
+                          onCycleFacecamMode = {
+                              val manager = facecamManager ?: return@FloatingOverlayManager "📷"
+                              val nextMode = when (manager.currentMode) {
+                                  FacecamMode.OFF -> FacecamMode.CAT_AVATAR
+                                  FacecamMode.CAT_AVATAR -> if (hasCameraPerm) FacecamMode.REAL_CAMERA else FacecamMode.OFF
+                                  FacecamMode.REAL_CAMERA -> FacecamMode.OFF
+                              }
+                              manager.setMode(nextMode, hasCameraPerm)
+                              when (nextMode) {
+                                  FacecamMode.CAT_AVATAR -> "🐱"
+                                  FacecamMode.REAL_CAMERA -> "📹"
+                                  FacecamMode.OFF -> "📷"
+                              }
+                          },
+                          onSwitchCamera = { facecamManager?.switchCamera() },
+                          onToggleFacecamShape = { facecamManager?.toggleShape() },
+                          onStopClicked = {
+                              stopRecording()
+                              stopSelf()
+                          }
+                      )
+                      overlayManager?.show(initialCamLabel = initialLabel)
+                  }
+              }
+
+              private fun createVideoFileDescriptor(): FileDescriptor? {
+                  val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                  val fileName = "rec0rd_$timestamp.mp4"
+
+                  val values = ContentValues().apply {
+                      put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                      put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                      put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/rec0rd!")
+                      put(MediaStore.Video.Media.IS_PENDING, 1)
+                  }
+
+                  videoUri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                  return videoUri?.let { contentResolver.openFileDescriptor(it, "w")?.fileDescriptor }
+              }
+
+              private fun stopRecording() {
+                  if (!isRecording) return
+                  isRecording = false
+
+                  facecamManager?.hide()
+                  facecamManager = null
+
+                  overlayManager?.hide()
+                  overlayManager = null
+
+                  avEncoder?.stop()
+                  avEncoder = null
+
+                  try {
+                      mediaProjection?.stop()
+                  } catch (_: Exception) {}
+                  mediaProjection = null
+
+                  videoUri?.let { uri ->
+                      val values = ContentValues().apply {
+                          put(MediaStore.Video.Media.IS_PENDING, 0)
+                      }
+                      contentResolver.update(uri, values, null, null)
+                  }
+              }
+
+              override fun onDestroy() {
+                  stopRecording()
+                  super.onDestroy()
+              }
+
+              private fun createNotification(): Notification {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          CHANNEL_ID,
+                          "rec0rd! Active Recording",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      val manager = getSystemService(NotificationManager::class.java)
+                      manager.createNotificationChannel(channel)
+                  }
+
+                  val stopIntent = Intent(this, RecordService::class.java).apply {
+                      action = ACTION_STOP
+                  }
+                  val stopPendingIntent = PendingIntent.getService(
+                      this, 0, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+
+                  val openAppIntent = Intent(this, MainActivity::class.java)
+                  val openPendingIntent = PendingIntent.getActivity(
+                      this, 0, openAppIntent, PendingIntent.FLAG_IMMUTABLE
+                  )
+
+                  return NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("rec0rd! sedang merekam")
+                      .setContentText("Ketuk STOP untuk mengakhiri & menyimpan video")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentIntent(openPendingIntent)
+                      .addAction(android.R.drawable.ic_media_pause, "STOP", stopPendingIntent)
+                      .setOngoing(true)
+                      .build()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/rec0rd/app/ui/home/MainActivity.kt
+          package com.rec0rd.app.ui.home
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.core.content.ContextCompat
+          import com.rec0rd.app.engine.audio.AudioMode
+          import com.rec0rd.app.engine.audio.VoiceEffect
+          import com.rec0rd.app.overlay.FacecamMode
+          import com.rec0rd.app.service.RecordService
+
+          class MainActivity : ComponentActivity() {
+
+              private lateinit var btnToggleRecord: Button
+              private var selectedAudioMode: AudioMode = AudioMode.INTERNAL_AND_MIC
+              private var selectedVoiceEffect: VoiceEffect = VoiceEffect.NORMAL
+              private var selectedFacecamMode: FacecamMode = FacecamMode.CAT_AVATAR
+
+              private val overlayPermissionLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) {
+                  if (Settings.canDrawOverlays(this)) {
+                      checkRuntimePermissions()
+                  } else {
+                      Toast.makeText(this, "Izin overlay diperlukan untuk tombol melayang, facecam & kuas", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              private val permissionLauncher = registerForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { permissions ->
+                  val audioGranted = permissions[Manifest.permission.RECORD_AUDIO] ?: false
+                  if (audioGranted || selectedAudioMode == AudioMode.MUTE) {
+                      requestScreenCapture()
+                  } else {
+                      Toast.makeText(this, "Izin audio diperlukan untuk merekam suara", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              private val screenCaptureLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { result ->
+                  if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                      val serviceIntent = Intent(this, RecordService::class.java).apply {
+                          action = RecordService.ACTION_START
+                          putExtra(RecordService.EXTRA_RESULT_CODE, result.resultCode)
+                          putExtra(RecordService.EXTRA_DATA, result.data)
+                          putExtra(RecordService.EXTRA_AUDIO_MODE, selectedAudioMode.name)
+                          putExtra(RecordService.EXTRA_VOICE_EFFECT, selectedVoiceEffect.name)
+                          putExtra(RecordService.EXTRA_FACECAM_MODE, selectedFacecamMode.name)
+                      }
+                      ContextCompat.startForegroundService(this, serviceIntent)
+                      btnToggleRecord.text = "Hentikan Rekaman"
+                      moveTaskToBack(true)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val scrollView = ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#121212"))
+                  }
+
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(48, 56, 48, 56)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "rec0rd!"
+                      textSize = 32f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                  }
+
+                  val subtitle = TextView(this).apply {
+                      text = "1080p • 60 FPS • Dual Audio • Cat VTuber • Brush"
+                      textSize = 13f
+                      setTextColor(Color.LTGRAY)
+                      gravity = Gravity.CENTER
+                      setPadding(0, 8, 0, 28)
+                  }
+
+                  layout.addView(title)
+                  layout.addView(subtitle)
+
+                  // 1. Pilihan Facecam
+                  layout.addView(createSectionTitle("Mode Facecam:"))
+                  val rgCam = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+                  val camOptions = listOf(
+                      Pair("🐱 Avatar Kucing Gamer (Reaktif Suara)", FacecamMode.CAT_AVATAR),
+                      Pair("📹 Kamera Wajah Asli (Depan/Belakang)", FacecamMode.REAL_CAMERA),
+                      Pair("❌ Matikan Facecam", FacecamMode.OFF)
+                  )
+                  camOptions.forEachIndexed { idx, (label, mode) ->
+                      rgCam.addView(RadioButton(this).apply {
+                          text = label
+                          setTextColor(Color.WHITE)
+                          id = 1000 + idx
+                          isChecked = (mode == selectedFacecamMode)
+                          setOnClickListener { selectedFacecamMode = mode }
+                      })
+                  }
+                  layout.addView(rgCam)
+
+                  // 2. Pilihan Sumber Audio
+                  layout.addView(createSectionTitle("Sumber Audio:"))
+                  val rgAudio = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+                  val audioOptions = listOf(
+                      Pair("🔊 Internal + Mikrofon (Noise Suppression)", AudioMode.INTERNAL_AND_MIC),
+                      Pair("🎮 Audio Internal Saja", AudioMode.INTERNAL_ONLY),
+                      Pair("🎙️ Mikrofon Saja", AudioMode.MIC_ONLY),
+                      Pair("🔇 Tanpa Suara", AudioMode.MUTE)
+                  )
+                  audioOptions.forEachIndexed { idx, (label, mode) ->
+                      rgAudio.addView(RadioButton(this).apply {
+                          text = label
+                          setTextColor(Color.WHITE)
+                          id = 2000 + idx
+                          isChecked = (mode == selectedAudioMode)
+                          setOnClickListener { selectedAudioMode = mode }
+                      })
+                  }
+                  layout.addView(rgAudio)
+
+                  // 3. Pilihan Efek Suara Mikrofon
+                  layout.addView(createSectionTitle("Efek Suara (Voice Changer):"))
+                  val rgFx = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+                  val fxOptions = listOf(
+                      Pair("Normal (Asli)", VoiceEffect.NORMAL),
+                      Pair("🐱 Kucing / Imut (Pitch Tinggi)", VoiceEffect.CAT_HIGH),
+                      Pair("🦍 Deep / Berat (Pitch Rendah)", VoiceEffect.DEEP_BASS),
+                      Pair("🤖 Robot", VoiceEffect.ROBOT)
+                  )
+                  fxOptions.forEachIndexed { idx, (label, fx) ->
+                      rgFx.addView(RadioButton(this).apply {
+                          text = label
+                          setTextColor(Color.WHITE)
+                          id = 3000 + idx
+                          isChecked = (fx == selectedVoiceEffect)
+                          setOnClickListener { selectedVoiceEffect = fx }
+                      })
+                  }
+                  layout.addView(rgFx)
+
+                  btnToggleRecord = Button(this).apply {
+                      text = if (RecordService.isRecording) "Hentikan Rekaman" else "Mulai Rekam Layar"
+                      val lp = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                      ).apply { topMargin = 36 }
+                      layoutParams = lp
+                      setOnClickListener {
+                          if (RecordService.isRecording) {
+                              stopRecordService()
+                          } else {
+                              checkPermissionsAndStart()
+                          }
+                      }
+                  }
+
+                  layout.addView(btnToggleRecord)
+                  scrollView.addView(layout)
+                  setContentView(scrollView)
+              }
+
+              private fun createSectionTitle(label: String): TextView {
+                  return TextView(this).apply {
+                      text = label
+                      textSize = 15f
+                      setTextColor(Color.parseColor("#00E5FF"))
+                      val lp = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                      ).apply { topMargin = 20; bottomMargin = 6 }
+                      layoutParams = lp
+                  }
+              }
+
+              private fun checkPermissionsAndStart() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Aktifkan izin 'Tampilkan di atas aplikasi lain' untuk rec0rd!", Toast.LENGTH_LONG).show()
+                      val intent = Intent(
+                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:$packageName")
+                      )
+                      overlayPermissionLauncher.launch(intent)
+                      return
+                  }
+                  checkRuntimePermissions()
+              }
+
+              private fun checkRuntimePermissions() {
+                  val requiredPermissions = mutableListOf(
+                      Manifest.permission.RECORD_AUDIO,
+                      Manifest.permission.CAMERA
+                  )
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      requiredPermissions.add(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+
+                  val allGranted = requiredPermissions.all {
+                      ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+                  }
+
+                  if (allGranted) {
+                      requestScreenCapture()
+                  } else {
+                      permissionLauncher.launch(requiredPermissions.toTypedArray())
+                  }
+              }
+
+              private fun requestScreenCapture() {
+                  val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
+              }
+
+              private fun stopRecordService() {
+                  val serviceIntent = Intent(this, RecordService::class.java).apply {
+                      action = RecordService.ACTION_STOP
+                  }
+                  startService(serviceIntent)
+                  btnToggleRecord.text = "Mulai Rekam Layar"
+                  Toast.makeText(this, "Video disimpan ke Movies/rec0rd!", Toast.LENGTH_LONG).show()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  btnToggleRecord.text = if (RecordService.isRecording) "Hentikan Rekaman" else "Mulai Rekam Layar"
+              }
           }
           EOF
 

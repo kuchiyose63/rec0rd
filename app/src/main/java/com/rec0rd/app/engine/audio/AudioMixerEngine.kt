@@ -8,7 +8,6 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjection
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -94,7 +93,6 @@ class AudioMixerEngine(
 
         if (audioMode == AudioMode.INTERNAL_AND_MIC || audioMode == AudioMode.MIC_ONLY) {
             try {
-                // Gunakan MIC standar agar sistem tidak membisukan audio internal
                 val rec = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
                     SAMPLE_RATE,
@@ -143,16 +141,11 @@ class AudioMixerEngine(
                 val validMic = if (readMic > 0) readMic else 0
 
                 if (validMic > 0) {
-                    val amp = calculateAmplitude(micBuf, validMic)
-                    onMicAmplitude(amp)
                     applySmoothVoiceEffect(micBuf, fxMicBuf, validMic)
-                } else {
-                    onMicAmplitude(0f)
                 }
 
-                // Jika kedua sumber belum menghasilkan data pada siklus ini, tidur singkat agar timing tetap stabil
                 if (validInternal == 0 && validMic == 0) {
-                    try { Thread.sleep(10) } catch (_: InterruptedException) {}
+                    try { Thread.sleep(12) } catch (_: InterruptedException) {}
                     onPcmDataReady(zeroBuf, chunkSize)
                     continue
                 }
@@ -188,21 +181,9 @@ class AudioMixerEngine(
                 }
             }
         }.apply {
-            priority = Thread.MAX_PRIORITY
+            priority = Thread.NORM_PRIORITY
             start()
         }
-    }
-
-    private fun calculateAmplitude(buf: ByteArray, length: Int): Float {
-        var maxVal = 0
-        var i = 0
-        while (i + 1 < length) {
-            val sample = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
-            val absSample = abs(sample)
-            if (absSample > maxVal) maxVal = absSample
-            i += 2
-        }
-        return min(1f, maxVal / 9000f)
     }
 
     private fun applySmoothVoiceEffect(inBuf: ByteArray, outBuf: ByteArray, length: Int) {
@@ -226,7 +207,6 @@ class AudioMixerEngine(
             return
         }
 
-        // Granular dual-head ring buffer pitch shifter (halus tanpa klik)
         val pitchFactor = if (voiceEffect == VoiceEffect.CAT_HIGH) 1.38 else 0.75
         val windowLen = 2048.0
 

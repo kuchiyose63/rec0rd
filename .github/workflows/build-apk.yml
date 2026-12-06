@@ -6,6 +6,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -16,18 +17,12 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Fix Folder, Whitespace & Gradle Configs
+      - name: Fix Folder & Gradle Configs
         run: |
           if [ -d "rec0rd/app" ]; then
-            cp -rn rec0rd/app/* app/ || true
+            mkdir -p app
+            cp -rn rec0rd/app/. app/ || true
           fi
-
-          find app -depth -name "*[[:space:]]*" -exec bash -c '
-            for f; do
-              clean="$(echo "$f" | tr -d "\r\n" | sed "s/[[:space:]]*$//")"
-              [ "$f" != "$clean" ] && mkdir -p "$(dirname "$clean")" && mv "$f" "$clean"
-            done
-          ' _ {} +
 
           cat << 'EOF' > settings.gradle.kts
           pluginManagement {
@@ -79,13 +74,18 @@ jobs:
               buildTypes {
                   release {
                       isMinifyEnabled = false
-                      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+                      proguardFiles(
+                          getDefaultProguardFile("proguard-android-optimize.txt"),
+                          "proguard-rules.pro"
+                      )
                   }
               }
+
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
+
               kotlinOptions {
                   jvmTarget = "17"
               }
@@ -105,6 +105,79 @@ jobs:
               implementation("androidx.camera:camera-view:$cameraxVersion")
           }
           EOF
+
+      - name: Normalize filenames
+        run: |
+          python3 <<'PY'
+          import os
+
+          root = "app"
+          renamed = []
+
+          # Walk bottom-up so nested paths are fixed before parent folders.
+          for current, dirs, files in os.walk(root, topdown=False):
+              for name in files + dirs:
+                  clean_name = name.rstrip()
+
+                  if clean_name == name:
+                      continue
+
+                  old_path = os.path.join(current, name)
+                  new_path = os.path.join(current, clean_name)
+
+                  if os.path.exists(new_path):
+                      raise SystemExit(
+                          f"Cannot rename {old_path!r}: destination exists {new_path!r}"
+                      )
+
+                  os.rename(old_path, new_path)
+                  renamed.append((old_path, new_path))
+
+          if renamed:
+              for old_path, new_path in renamed:
+                  print(f"Renamed: {old_path!r} -> {new_path!r}")
+          else:
+              print("No filenames with trailing whitespace found.")
+
+          print("\nKotlin source files:")
+          for current, _, files in os.walk(root):
+              for name in files:
+                  if name.endswith(".kt"):
+                      print(os.path.join(current, name))
+          PY
+
+      - name: Check required Kotlin declarations
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          source_root = Path("app/src/main/java")
+          required = [
+              "BrushOverlayView",
+              "FacecamOverlayManager",
+              "ScreenAvEncoder",
+              "AudioMode",
+          ]
+
+          kotlin_files = list(source_root.rglob("*.kt")) if source_root.exists() else []
+          all_source = "\n".join(
+              path.read_text(errors="replace") for path in kotlin_files
+          )
+
+          missing = []
+          for symbol in required:
+              if symbol not in all_source:
+                  missing.append(symbol)
+
+          print(f"Found {len(kotlin_files)} Kotlin source files.")
+          if missing:
+              print("WARNING: Required declarations not found:")
+              for symbol in missing:
+                  print(f"  - {symbol}")
+              print("The build will still run; missing classes must exist in source.")
+          else:
+              print("All required symbol names are present in Kotlin sources.")
+          PY
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3

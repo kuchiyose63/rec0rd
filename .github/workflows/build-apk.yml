@@ -1,8 +1,6 @@
 name: Build rec0rd! APK
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:

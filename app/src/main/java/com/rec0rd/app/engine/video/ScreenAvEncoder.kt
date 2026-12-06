@@ -39,8 +39,7 @@ class ScreenAvEncoder(
 
     private var firstVideoPtsUs = -1L
     private var lastVideoPtsUs = 0L
-    private var firstAudioPtsUs = -1L
-    private var lastAudioPtsUs = 0L
+    private var totalAudioSamplesFed = 0L
 
     @Volatile
     private var isEncoding = false
@@ -54,8 +53,7 @@ class ScreenAvEncoder(
     fun start() {
         firstVideoPtsUs = -1L
         lastVideoPtsUs = 0L
-        firstAudioPtsUs = -1L
-        lastAudioPtsUs = 0L
+        totalAudioSamplesFed = 0L
 
         mediaMuxer = MediaMuxer(outputFd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
@@ -128,20 +126,17 @@ class ScreenAvEncoder(
         if (!isEncoding) return
         val encoder = audioEncoder ?: return
         try {
-            val inputIndex = encoder.dequeueInputBuffer(10000)
+            val inputIndex = encoder.dequeueInputBuffer(25000)
             if (inputIndex >= 0) {
                 val inputBuffer = encoder.getInputBuffer(inputIndex) ?: return
                 inputBuffer.clear()
                 inputBuffer.put(pcmData, 0, length)
 
-                val rawUs = System.nanoTime() / 1000L
-                if (firstAudioPtsUs < 0L) {
-                    firstAudioPtsUs = rawUs
-                }
-                val normalizedPts = max(lastAudioPtsUs + 1L, rawUs - firstAudioPtsUs)
-                lastAudioPtsUs = normalizedPts
+                // Timestamp berbasis jumlah sampel PCM agar 100% stabil tanpa jitter saat efek suara aktif
+                val ptsUs = (totalAudioSamplesFed * 1_000_000L) / AudioMixerEngine.SAMPLE_RATE
+                totalAudioSamplesFed += (length / 2).toLong()
 
-                encoder.queueInputBuffer(inputIndex, 0, length, normalizedPts, 0)
+                encoder.queueInputBuffer(inputIndex, 0, length, ptsUs, 0)
             }
         } catch (_: Exception) {}
     }

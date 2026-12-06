@@ -2,9 +2,14 @@ package com.rec0rd.app.overlay
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Outline
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.util.Size
@@ -14,9 +19,7 @@ import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
-import androidx.annotation.OptIn
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
@@ -25,21 +28,64 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.face.FaceDetection
-import com.google.mlkit.vision.face.FaceDetector
-import com.google.mlkit.vision.face.FaceDetectorOptions
-import com.google.mlkit.vision.face.FaceLandmark
+import com.google.mlkit.vision.segmentation.Segmentation
+import com.google.mlkit.vision.segmentation.Segmenter
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.rec0rd.app.util.DeviceCapabilities
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
-import kotlin.math.hypot
-import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 enum class FacecamMode {
     OFF,
-    CAT_AVATAR,
-    REAL_CAMERA
+    FRAMELESS_CAMERA,
+    CUTOUT_CAMERA
+}
+
+class CutoutCanvasView(context: Context) : View(context) {
+    private var currentBitmap: Bitmap? = null
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val destRect = Rect()
+
+    fun updateFrame(bitmap: Bitmap) {
+        val old = currentBitmap
+        currentBitmap = bitmap
+        if (old != null && old != bitmap && !old.isRecycled) {
+            old.recycle()
+        }
+        postInvalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val bmp = currentBitmap ?: return
+        if (bmp.isRecycled || width <= 0 || height <= 0) return
+
+        // Center-crop agar proporsi wajah selalu pas memenuhi area jendela
+        val viewRatio = width.toFloat() / height.toFloat()
+        val bmpRatio = bmp.width.toFloat() / bmp.height.toFloat()
+
+        if (bmpRatio > viewRatio) {
+            val scaledW = (height * bmpRatio).roundToInt()
+            val offsetX = (width - scaledW) / 2
+            destRect.set(offsetX, 0, offsetX + scaledW, height)
+        } else {
+            val scaledH = (width / bmpRatio).roundToInt()
+            val offsetY = (height - scaledH) / 2
+            destRect.set(0, offsetY, width, offsetY + scaledH)
+        }
+
+        canvas.drawBitmap(bmp, null, destRect, bitmapPaint)
+    }
+
+    fun clear() {
+        currentBitmap?.let {
+            if (!it.isRecycled) it.recycle()
+        }
+        currentBitmap = null
+    }
 }
 
 class FacecamOverlayManager(
@@ -49,17 +95,22 @@ class FacecamOverlayManager(
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var containerView: FrameLayout? = null
     private var previewView: PreviewView? = null
-    private var catAvatarView: CatAvatarView? = null
+    private var cutoutView: CutoutCanvasView? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var analysisExecutor: ExecutorService? = null
-    private var faceDetector: FaceDetector? = null
+    private var segmenter: Segmenter? = null
 
     var currentMode = FacecamMode.OFF
         private set
     private var isFrontCamera = true
     private var isCircleShape = false
-    private var sizeIndex = 1
-    private val sizeOptions = listOf(280, 360, 460)
+    private var sizeIndex = 0
+    private val widthRatios = listOf(0.20f, 0.26f, 0.32f)
+
+    @Volatile
+    private var lastProcessedMs = 0L
+    @Volatile
+    private var isProcessingFrame = false
 
     private val overlayType: Int
         get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -69,38 +120,21 @@ class FacecamOverlayManager(
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-    @SuppressLint("ClickableViewAccessibility")
     fun setMode(mode: FacecamMode, hasCameraPerm: Boolean) {
-        if (mode == FacecamMode.OFF) {
+        if (mode == FacecamMode.OFF || !hasCameraPerm) {
             hide()
-            return
-        }
-        if (mode == FacecamMode.REAL_CAMERA && !hasCameraPerm) {
             return
         }
 
         currentMode = mode
         ensureContainer()
+        updateContainerStyle()
 
         val container = containerView ?: return
         container.removeAllViews()
         unbindCamera()
 
-        if (mode == FacecamMode.CAT_AVATAR) {
-            val catView = CatAvatarView(context).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            }
-            catAvatarView = catView
-            container.addView(catView)
-
-            if (hasCameraPerm) {
-                bindFaceTrackingAnalysis()
-            }
-        } else if (mode == FacecamMode.REAL_CAMERA) {
-            catAvatarView = null
+        if (mode == FacecamMode.FRAMELESS_CAMERA) {
             val preview = PreviewView(context).apply {
                 implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                 scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -111,45 +145,45 @@ class FacecamOverlayManager(
             }
             previewView = preview
             container.addView(preview)
-            bindRealCamera()
+            bindFramelessCamera()
+        } else if (mode == FacecamMode.CUTOUT_CAMERA) {
+            val view = CutoutCanvasView(context).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            cutoutView = view
+            container.addView(view)
+            bindCutoutCamera()
         }
     }
 
-    fun updateVoiceAmplitude(amplitude: Float) {
-        catAvatarView?.updateAmplitude(amplitude)
+    private fun computeDimensions(): Pair<Int, Int> {
+        val (screenW, screenH) = DeviceCapabilities.getRealScreenSize(context)
+        val baseShortSide = min(screenW, screenH)
+        val w = (baseShortSide * widthRatios[sizeIndex]).roundToInt().coerceAtLeast(150)
+        val h = if (isCircleShape) w else (w * 1.30f).roundToInt()
+        return Pair(w, h)
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun ensureContainer() {
         if (containerView != null) return
 
-        val currentSize = sizeOptions[sizeIndex]
-        val container = FrameLayout(context).apply {
-            setBackgroundColor(Color.BLACK)
-            clipToOutline = true
-            elevation = 16f
-            foreground = GradientDrawable().apply {
-                setStroke(6, Color.WHITE)
-                if (isCircleShape) {
-                    shape = GradientDrawable.OVAL
-                } else {
-                    cornerRadius = 36f
-                }
-            }
-        }
-
-        applyOutlineShape(container)
+        val (initW, initH) = computeDimensions()
+        val container = FrameLayout(context)
 
         val params = WindowManager.LayoutParams(
-            currentSize,
-            currentSize,
+            initW,
+            initH,
             overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = 36
-            y = 200
+            x = 28
+            y = 180
         }
 
         var initialX = 0
@@ -188,96 +222,38 @@ class FacecamOverlayManager(
         windowManager.addView(container, params)
     }
 
-    private fun bindFaceTrackingAnalysis() {
-        val options = FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-            .enableTracking()
-            .build()
+    private fun updateContainerStyle() {
+        val container = containerView ?: return
+        val (w, h) = computeDimensions()
+        val params = container.layoutParams as WindowManager.LayoutParams
+        params.width = w
+        params.height = h
+        windowManager.updateViewLayout(container, params)
 
-        val detector = FaceDetection.getClient(options)
-        faceDetector = detector
-
-        val executor = Executors.newSingleThreadExecutor()
-        analysisExecutor = executor
-
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-        cameraProviderFuture.addListener({
-            try {
-                val provider = cameraProviderFuture.get()
-                cameraProvider = provider
-                provider.unbindAll()
-
-                @Suppress("DEPRECATION")
-                val analysis = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(320, 240))
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build()
-
-                analysis.setAnalyzer(executor) { imageProxy ->
-                    processFaceFrame(detector, imageProxy)
-                }
-
-                provider.bindToLifecycle(
-                    lifecycleOwner,
-                    CameraSelector.DEFAULT_FRONT_CAMERA,
-                    analysis
-                )
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }, ContextCompat.getMainExecutor(context))
-    }
-
-    @OptIn(ExperimentalGetImage::class)
-    private fun processFaceFrame(detector: FaceDetector, imageProxy: ImageProxy) {
-        val mediaImage = imageProxy.image
-        if (mediaImage == null) {
-            imageProxy.close()
-            return
-        }
-
-        val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-        detector.process(image)
-            .addOnSuccessListener { faces ->
-                val face = faces.firstOrNull()
-                if (face != null) {
-                    val leftEye = face.leftEyeOpenProbability ?: 1f
-                    val rightEye = face.rightEyeOpenProbability ?: 1f
-
-                    // Hitung bukaan mulut dari landmark bibir & hidung
-                    var mouthRatio = 0f
-                    val mouthBottom = face.getLandmark(FaceLandmark.MOUTH_BOTTOM)?.position
-                    val mouthLeft = face.getLandmark(FaceLandmark.MOUTH_LEFT)?.position
-                    val mouthRight = face.getLandmark(FaceLandmark.MOUTH_RIGHT)?.position
-                    val noseBase = face.getLandmark(FaceLandmark.NOSE_BASE)?.position
-
-                    if (mouthBottom != null && mouthLeft != null && mouthRight != null && noseBase != null) {
-                        val mouthWidth = max(1f, hypot(mouthRight.x - mouthLeft.x, mouthRight.y - mouthLeft.y))
-                        val noseToChin = hypot(mouthBottom.x - noseBase.x, mouthBottom.y - noseBase.y)
-                        val ratio = noseToChin / mouthWidth
-                        mouthRatio = min(1f, max(0f, (ratio - 0.52f) * 3.8f))
-                    }
-
-                    catAvatarView?.updateFaceTracking(
-                        targetYaw = face.headEulerAngleY,
-                        targetPitch = face.headEulerAngleX,
-                        targetRoll = face.headEulerAngleZ,
-                        targetLeftEye = leftEye,
-                        targetRightEye = rightEye,
-                        targetCamMouth = mouthRatio
-                    )
+        if (currentMode == FacecamMode.CUTOUT_CAMERA) {
+            // Transparan total tanpa bingkai kotak agar menyatu langsung dengan layar
+            container.setBackgroundColor(Color.TRANSPARENT)
+            container.clipToOutline = false
+            container.elevation = 0f
+            container.foreground = null
+        } else {
+            // Mode Frameless: sudut membulat bersih dengan garis tepi sangat tipis
+            container.setBackgroundColor(Color.TRANSPARENT)
+            container.clipToOutline = true
+            container.elevation = 8f
+            container.foreground = GradientDrawable().apply {
+                setStroke(2, Color.parseColor("#55FFFFFF"))
+                if (isCircleShape) {
+                    shape = GradientDrawable.OVAL
                 } else {
-                    catAvatarView?.onFaceLost()
+                    cornerRadius = 28f
                 }
             }
-            .addOnCompleteListener {
-                imageProxy.close()
-            }
+            applyOutlineShape(container)
+        }
     }
 
-    private fun bindRealCamera() {
+    private fun bindFramelessCamera() {
         val preview = previewView ?: return
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
 
@@ -304,47 +280,174 @@ class FacecamOverlayManager(
         }, ContextCompat.getMainExecutor(context))
     }
 
-    private fun unbindCamera() {
-        try { cameraProvider?.unbindAll() } catch (_: Exception) {}
-        try { faceDetector?.close() } catch (_: Exception) {}
-        try { analysisExecutor?.shutdownNow() } catch (_: Exception) {}
-        cameraProvider = null
-        faceDetector = null
-        analysisExecutor = null
-        previewView = null
-    }
+    private fun bindCutoutCamera() {
+        val options = SelfieSegmenterOptions.Builder()
+            .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
+            .build()
+        val segClient = Segmentation.getClient(options)
+        segmenter = segClient
 
-    fun switchCamera() {
-        if (currentMode != FacecamMode.REAL_CAMERA) return
-        isFrontCamera = !isFrontCamera
-        bindRealCamera()
-    }
+        val executor = Executors.newSingleThreadExecutor()
+        analysisExecutor = executor
 
-    fun toggleShape() {
-        if (currentMode == FacecamMode.OFF) return
-        isCircleShape = !isCircleShape
-        containerView?.let { container ->
-            applyOutlineShape(container)
-            container.foreground = GradientDrawable().apply {
-                setStroke(6, Color.WHITE)
-                if (isCircleShape) {
-                    shape = GradientDrawable.OVAL
-                } else {
-                    cornerRadius = 36f
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+        cameraProviderFuture.addListener({
+            try {
+                val provider = cameraProviderFuture.get()
+                cameraProvider = provider
+                provider.unbindAll()
+
+                @Suppress("DEPRECATION")
+                val analysis = ImageAnalysis.Builder()
+                    .setTargetResolution(Size(240, 320))
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+
+                analysis.setAnalyzer(executor) { imageProxy ->
+                    processCutoutFrame(segClient, imageProxy)
                 }
+
+                val selector = if (isFrontCamera) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
+
+                provider.bindToLifecycle(lifecycleOwner, selector, analysis)
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
+        }, ContextCompat.getMainExecutor(context))
+    }
+
+    private fun processCutoutFrame(segClient: Segmenter, imageProxy: ImageProxy) {
+        val now = System.currentTimeMillis()
+        // Batasi maksimal ~24 FPS (42ms) agar CPU tetap adem & UI responsif
+        if (isProcessingFrame || now - lastProcessedMs < 42L) {
+            imageProxy.close()
+            return
+        }
+
+        val uprightBmp = extractUprightBitmap(imageProxy, isFrontCamera)
+        imageProxy.close()
+
+        if (uprightBmp == null) return
+
+        isProcessingFrame = true
+        lastProcessedMs = now
+
+        val inputImage = InputImage.fromBitmap(uprightBmp, 0)
+        segClient.process(inputImage)
+            .addOnSuccessListener { mask ->
+                val w = uprightBmp.width
+                val h = uprightBmp.height
+                val maskW = mask.width
+                val maskH = mask.height
+                val maskBuf = mask.buffer
+                maskBuf.rewind()
+
+                if (maskW == w && maskH == h) {
+                    val pixels = IntArray(w * h)
+                    uprightBmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+                    for (i in pixels.indices) {
+                        val conf = maskBuf.float
+                        if (conf < 0.35f) {
+                            pixels[i] = Color.TRANSPARENT
+                        } else if (conf < 0.72f) {
+                            val alpha = (((conf - 0.35f) / 0.37f) * 255f).toInt().coerceIn(0, 255)
+                            pixels[i] = (alpha shl 24) or (pixels[i] and 0x00FFFFFF)
+                        }
+                    }
+
+                    val cutoutBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    cutoutBmp.setPixels(pixels, 0, w, 0, 0, w, h)
+                    cutoutView?.updateFrame(cutoutBmp)
+                }
+                uprightBmp.recycle()
+            }
+            .addOnFailureListener {
+                uprightBmp.recycle()
+            }
+            .addOnCompleteListener {
+                isProcessingFrame = false
+            }
+    }
+
+    private fun extractUprightBitmap(imageProxy: ImageProxy, mirror: Boolean): Bitmap? {
+        return try {
+            val plane = imageProxy.planes[0]
+            val buffer = plane.buffer
+            buffer.rewind()
+
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val w = imageProxy.width
+            val h = imageProxy.height
+            val rowPadding = rowStride - pixelStride * w
+
+            val paddedBmp = Bitmap.createBitmap(
+                w + rowPadding / pixelStride,
+                h,
+                Bitmap.Config.ARGB_8888
+            )
+            paddedBmp.copyPixelsFromBuffer(buffer)
+
+            val croppedBmp = if (rowPadding == 0) {
+                paddedBmp
+            } else {
+                Bitmap.createBitmap(paddedBmp, 0, 0, w, h).also { paddedBmp.recycle() }
+            }
+
+            val rotation = imageProxy.imageInfo.rotationDegrees
+            if (rotation == 0 && !mirror) {
+                croppedBmp
+            } else {
+                val matrix = Matrix().apply {
+                    if (rotation != 0) postRotate(rotation.toFloat())
+                    if (mirror) postScale(-1f, 1f)
+                }
+                Bitmap.createBitmap(croppedBmp, 0, 0, croppedBmp.width, croppedBmp.height, matrix, true)
+                    .also { croppedBmp.recycle() }
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
+    private fun unbindCamera() {
+        try { cameraProvider?.unbindAll() } catch (_: Exception) {}
+        try { segmenter?.close() } catch (_: Exception) {}
+        try { analysisExecutor?.shutdownNow() } catch (_: Exception) {}
+        cutoutView?.clear()
+        cameraProvider = null
+        segmenter = null
+        analysisExecutor = null
+        previewView = null
+        cutoutView = null
+        isProcessingFrame = false
+    }
+
+    fun switchCamera() {
+        if (currentMode == FacecamMode.OFF) return
+        isFrontCamera = !isFrontCamera
+        if (currentMode == FacecamMode.FRAMELESS_CAMERA) {
+            bindFramelessCamera()
+        } else {
+            bindCutoutCamera()
+        }
+    }
+
+    fun toggleShape() {
+        if (currentMode != FacecamMode.FRAMELESS_CAMERA) return
+        isCircleShape = !isCircleShape
+        updateContainerStyle()
+    }
+
     private fun cycleSize() {
-        val container = containerView ?: return
-        sizeIndex = (sizeIndex + 1) % sizeOptions.size
-        val newSize = sizeOptions[sizeIndex]
-        val params = container.layoutParams as WindowManager.LayoutParams
-        params.width = newSize
-        params.height = newSize
-        windowManager.updateViewLayout(container, params)
-        container.invalidateOutline()
+        sizeIndex = (sizeIndex + 1) % widthRatios.size
+        updateContainerStyle()
     }
 
     private fun applyOutlineShape(view: View) {
@@ -353,7 +456,7 @@ class FacecamOverlayManager(
                 if (isCircleShape) {
                     outline.setOval(0, 0, v.width, v.height)
                 } else {
-                    outline.setRoundRect(0, 0, v.width, v.height, 36f)
+                    outline.setRoundRect(0, 0, v.width, v.height, 28f)
                 }
             }
         }
@@ -361,7 +464,6 @@ class FacecamOverlayManager(
 
     fun hide() {
         unbindCamera()
-        catAvatarView = null
         containerView?.let {
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }

@@ -3,39 +3,37 @@ package com.rec0rd.app.overlay
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
-import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewOutlineProvider
 import android.view.WindowManager
-import android.widget.FrameLayout
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.LifecycleOwner
+import android.widget.LinearLayout
+import android.widget.TextView
 import kotlin.math.abs
 
-class FacecamOverlayManager(
+class FloatingOverlayManager(
     private val context: Context,
-    private val lifecycleOwner: LifecycleOwner
+    private val onToggleFacecam: () -> Boolean,
+    private val onSwitchCamera: () -> Unit,
+    private val onToggleFacecamShape: () -> Unit,
+    private val onStopClicked: () -> Unit
 ) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    private var containerView: FrameLayout? = null
-    private var previewView: PreviewView? = null
-    private var cameraProvider: ProcessCameraProvider? = null
+    private var floatingContainer: LinearLayout? = null
+    private var brushView: BrushOverlayView? = null
+    private var isBrushActive = false
+    private var isExpanded = false
+    private var colorIndex = 0
 
-    var isShowing = false
-        private set
-    private var isFrontCamera = true
-    private var isCircleShape = true
-    private var sizeIndex = 0
-    private val sizeOptions = listOf(260, 340, 440) // Kecil, Sedang, Besar (px)
+    private val brushColors = listOf(
+        Color.parseColor("#FF3B30"),
+        Color.parseColor("#FFCC00"),
+        Color.parseColor("#34C759"),
+        Color.parseColor("#007AFF")
+    )
 
     private val overlayType: Int
         get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -46,47 +44,96 @@ class FacecamOverlayManager(
         }
 
     @SuppressLint("ClickableViewAccessibility")
-    fun show() {
-        if (isShowing) return
+    fun show(initialFacecamActive: Boolean = false) {
+        if (floatingContainer != null) return
 
-        val currentSize = sizeOptions[sizeIndex]
-
-        val preview = PreviewView(context).apply {
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        val container = FrameLayout(context).apply {
-            setBackgroundColor(Color.BLACK)
-            clipToOutline = true
-            elevation = 16f
-            addView(preview)
-            foreground = GradientDrawable().apply {
-                setStroke(6, Color.WHITE)
-                if (isCircleShape) {
-                    shape = GradientDrawable.OVAL
-                } else {
-                    cornerRadius = 36f
-                }
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(14, 10, 14, 10)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC1C1C1E"))
+                cornerRadius = 60f
             }
         }
 
-        applyOutlineShape(container)
+        val btnMain = createBubbleButton("REC", Color.parseColor("#FF3B30"))
+        val btnCam = createBubbleButton("📷", Color.parseColor("#3A3A3C")).apply {
+            visibility = View.GONE
+            alpha = if (initialFacecamActive) 1.0f else 0.5f
+        }
+        val btnFlip = createBubbleButton("🔄", Color.parseColor("#3A3A3C")).apply {
+            visibility = View.GONE
+        }
+        val btnShape = createBubbleButton("🔲", Color.parseColor("#3A3A3C")).apply {
+            visibility = View.GONE
+        }
+        val btnBrush = createBubbleButton("✏️", Color.parseColor("#3A3A3C")).apply {
+            visibility = View.GONE
+            alpha = 0.5f
+        }
+        val btnColor = createBubbleButton("🎨", Color.parseColor("#3A3A3C")).apply {
+            visibility = View.GONE
+        }
+        val btnClear = createBubbleButton("🧹", Color.parseColor("#3A3A3C")).apply {
+            visibility = View.GONE
+        }
+        val btnStop = createBubbleButton("⏹", Color.parseColor("#FF3B30")).apply {
+            visibility = View.GONE
+        }
+
+        btnCam.setOnClickListener {
+            val active = onToggleFacecam()
+            btnCam.alpha = if (active) 1.0f else 0.5f
+        }
+
+        btnFlip.setOnClickListener {
+            onSwitchCamera()
+        }
+
+        btnShape.setOnClickListener {
+            onToggleFacecamShape()
+        }
+
+        btnBrush.setOnClickListener {
+            toggleBrushMode()
+            btnBrush.alpha = if (isBrushActive) 1.0f else 0.5f
+        }
+
+        btnColor.setOnClickListener {
+            colorIndex = (colorIndex + 1) % brushColors.size
+            val nextColor = brushColors[colorIndex]
+            brushView?.setBrushColor(nextColor)
+            (btnColor.background as? GradientDrawable)?.setColor(nextColor)
+        }
+
+        btnClear.setOnClickListener {
+            brushView?.clearCanvas()
+        }
+
+        btnStop.setOnClickListener {
+            onStopClicked()
+        }
+
+        container.addView(btnMain)
+        container.addView(btnCam)
+        container.addView(btnFlip)
+        container.addView(btnShape)
+        container.addView(btnBrush)
+        container.addView(btnColor)
+        container.addView(btnClear)
+        container.addView(btnStop)
 
         val params = WindowManager.LayoutParams(
-            currentSize,
-            currentSize,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = 40
-            y = 220
+            gravity = Gravity.TOP or Gravity.START
+            x = 30
+            y = 300
         }
 
         var initialX = 0
@@ -94,7 +141,7 @@ class FacecamOverlayManager(
         var initialTouchX = 0f
         var initialTouchY = 0f
 
-        container.setOnTouchListener { _, event ->
+        btnMain.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     initialX = params.x
@@ -104,8 +151,7 @@ class FacecamOverlayManager(
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    // Karena gravity END, geser ke kanan mengurangi nilai x
-                    params.x = initialX - (event.rawX - initialTouchX).toInt()
+                    params.x = initialX + (event.rawX - initialTouchX).toInt()
                     params.y = initialY + (event.rawY - initialTouchY).toInt()
                     windowManager.updateViewLayout(container, params)
                     true
@@ -114,7 +160,15 @@ class FacecamOverlayManager(
                     val diffX = abs(event.rawX - initialTouchX)
                     val diffY = abs(event.rawY - initialTouchY)
                     if (diffX < 15 && diffY < 15) {
-                        cycleSize()
+                        isExpanded = !isExpanded
+                        val vis = if (isExpanded) View.VISIBLE else View.GONE
+                        btnCam.visibility = vis
+                        btnFlip.visibility = vis
+                        btnShape.visibility = vis
+                        btnBrush.visibility = vis
+                        btnColor.visibility = vis
+                        btnClear.visibility = vis
+                        btnStop.visibility = vis
                     }
                     true
                 }
@@ -122,100 +176,70 @@ class FacecamOverlayManager(
             }
         }
 
-        containerView = container
-        previewView = preview
+        floatingContainer = container
         windowManager.addView(container, params)
-        isShowing = true
-
-        bindCamera()
     }
 
-    private fun bindCamera() {
-        val preview = previewView ?: return
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-
-        cameraProviderFuture.addListener({
-            try {
-                val provider = cameraProviderFuture.get()
-                cameraProvider = provider
-                provider.unbindAll()
-
-                val previewUseCase = Preview.Builder().build().also {
-                    it.setSurfaceProvider(preview.surfaceProvider)
-                }
-
-                val selector = if (isFrontCamera) {
-                    CameraSelector.DEFAULT_FRONT_CAMERA
-                } else {
-                    CameraSelector.DEFAULT_BACK_CAMERA
-                }
-
-                provider.bindToLifecycle(lifecycleOwner, selector, previewUseCase)
-            } catch (e: Exception) {
-                e.printStackTrace()
+    private fun createBubbleButton(label: String, bgColor: Int): TextView {
+        return TextView(context).apply {
+            text = label
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            val size = 76
+            layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                setMargins(4, 0, 4, 0)
             }
-        }, ContextCompat.getMainExecutor(context))
-    }
-
-    fun switchCamera() {
-        if (!isShowing) return
-        isFrontCamera = !isFrontCamera
-        bindCamera()
-    }
-
-    fun toggleShape() {
-        if (!isShowing) return
-        isCircleShape = !isCircleShape
-        containerView?.let { container ->
-            applyOutlineShape(container)
-            container.foreground = GradientDrawable().apply {
-                setStroke(6, Color.WHITE)
-                if (isCircleShape) {
-                    shape = GradientDrawable.OVAL
-                } else {
-                    cornerRadius = 36f
-                }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(bgColor)
             }
         }
     }
 
-    private fun cycleSize() {
-        val container = containerView ?: return
-        sizeIndex = (sizeIndex + 1) % sizeOptions.size
-        val newSize = sizeOptions[sizeIndex]
-        val params = container.layoutParams as WindowManager.LayoutParams
-        params.width = newSize
-        params.height = newSize
-        windowManager.updateViewLayout(container, params)
-        container.invalidateOutline()
+    private fun toggleBrushMode() {
+        if (isBrushActive) {
+            removeBrushView()
+            isBrushActive = false
+        } else {
+            val canvasView = BrushOverlayView(context)
+            val brushParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                overlayType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT
+            )
+            windowManager.addView(canvasView, brushParams)
+            brushView = canvasView
+
+            floatingContainer?.let { menu ->
+                val currentParams = menu.layoutParams
+                windowManager.removeView(menu)
+                windowManager.addView(menu, currentParams)
+            }
+            isBrushActive = true
+        }
     }
 
-    private fun applyOutlineShape(view: View) {
-        view.outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(v: View, outline: Outline) {
-                if (isCircleShape) {
-                    outline.setOval(0, 0, v.width, v.height)
-                } else {
-                    outline.setRoundRect(0, 0, v.width, v.height, 36f)
-                }
-            }
+    private fun removeBrushView() {
+        brushView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {}
+            brushView = null
         }
     }
 
     fun hide() {
-        if (!isShowing) return
-        try {
-            cameraProvider?.unbindAll()
-        } catch (_: Exception) {}
-        cameraProvider = null
-
-        containerView?.let {
+        removeBrushView()
+        floatingContainer?.let {
             try {
                 windowManager.removeView(it)
             } catch (_: Exception) {}
+            floatingContainer = null
         }
-        containerView = null
-        previewView = null
-        isShowing = false
+        isBrushActive = false
+        isExpanded = false
     }
 }

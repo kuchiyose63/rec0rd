@@ -16,7 +16,7 @@ import kotlin.math.abs
 
 class FloatingOverlayManager(
     private val context: Context,
-    private val onToggleFacecam: () -> Boolean,
+    private val onCycleFacecamMode: () -> String,
     private val onSwitchCamera: () -> Unit,
     private val onToggleFacecamShape: () -> Unit,
     private val onStopClicked: () -> Unit
@@ -44,7 +44,7 @@ class FloatingOverlayManager(
         }
 
     @SuppressLint("ClickableViewAccessibility")
-    fun show(initialFacecamActive: Boolean = false) {
+    fun show(initialCamLabel: String = "📷") {
         if (floatingContainer != null) return
 
         val container = LinearLayout(context).apply {
@@ -58,9 +58,8 @@ class FloatingOverlayManager(
         }
 
         val btnMain = createBubbleButton("REC", Color.parseColor("#FF3B30"))
-        val btnCam = createBubbleButton("📷", Color.parseColor("#3A3A3C")).apply {
+        val btnCam = createBubbleButton(initialCamLabel, Color.parseColor("#3A3A3C")).apply {
             visibility = View.GONE
-            alpha = if (initialFacecamActive) 1.0f else 0.5f
         }
         val btnFlip = createBubbleButton("🔄", Color.parseColor("#3A3A3C")).apply {
             visibility = View.GONE
@@ -83,8 +82,7 @@ class FloatingOverlayManager(
         }
 
         btnCam.setOnClickListener {
-            val active = onToggleFacecam()
-            btnCam.alpha = if (active) 1.0f else 0.5f
+            btnCam.text = onCycleFacecamMode()
         }
 
         btnFlip.setOnClickListener {

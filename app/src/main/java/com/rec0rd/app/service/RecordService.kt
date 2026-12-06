@@ -24,7 +24,9 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import com.rec0rd.app.engine.audio.AudioMode
+import com.rec0rd.app.engine.audio.VoiceEffect
 import com.rec0rd.app.engine.video.ScreenAvEncoder
+import com.rec0rd.app.overlay.FacecamMode
 import com.rec0rd.app.overlay.FacecamOverlayManager
 import com.rec0rd.app.overlay.FloatingOverlayManager
 import com.rec0rd.app.ui.home.MainActivity
@@ -47,7 +49,8 @@ class RecordService : LifecycleService() {
         const val EXTRA_RESULT_CODE = "EXTRA_RESULT_CODE"
         const val EXTRA_DATA = "EXTRA_DATA"
         const val EXTRA_AUDIO_MODE = "EXTRA_AUDIO_MODE"
-        const val EXTRA_ENABLE_FACECAM = "EXTRA_ENABLE_FACECAM"
+        const val EXTRA_VOICE_EFFECT = "EXTRA_VOICE_EFFECT"
+        const val EXTRA_FACECAM_MODE = "EXTRA_FACECAM_MODE"
         const val CHANNEL_ID = "rec0rd_channel"
         const val NOTIFICATION_ID = 1001
         var isRecording = false
@@ -58,9 +61,9 @@ class RecordService : LifecycleService() {
         when (intent?.action) {
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-                val audioModeName = intent.getStringExtra(EXTRA_AUDIO_MODE) ?: AudioMode.INTERNAL_AND_MIC.name
-                val audioMode = AudioMode.valueOf(audioModeName)
-                val enableFacecam = intent.getBooleanExtra(EXTRA_ENABLE_FACECAM, false)
+                val audioMode = AudioMode.valueOf(intent.getStringExtra(EXTRA_AUDIO_MODE) ?: AudioMode.INTERNAL_AND_MIC.name)
+                val voiceEffect = VoiceEffect.valueOf(intent.getStringExtra(EXTRA_VOICE_EFFECT) ?: VoiceEffect.NORMAL.name)
+                val facecamMode = FacecamMode.valueOf(intent.getStringExtra(EXTRA_FACECAM_MODE) ?: FacecamMode.OFF.name)
 
                 val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
@@ -71,7 +74,7 @@ class RecordService : LifecycleService() {
 
                 if (resultCode == Activity.RESULT_OK && data != null) {
                     startAsForeground()
-                    startRecording(resultCode, data, audioMode, enableFacecam)
+                    startRecording(resultCode, data, audioMode, voiceEffect, facecamMode)
                 }
             }
             ACTION_STOP -> {
@@ -96,7 +99,13 @@ class RecordService : LifecycleService() {
         }
     }
 
-    private fun startRecording(resultCode: Int, data: Intent, audioMode: AudioMode, enableFacecam: Boolean) {
+    private fun startRecording(
+        resultCode: Int,
+        data: Intent,
+        audioMode: AudioMode,
+        voiceEffect: VoiceEffect,
+        initialFacecamMode: FacecamMode
+    ) {
         val windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -127,33 +136,42 @@ class RecordService : LifecycleService() {
             fps = 60,
             bitrate = 12 * 1000 * 1000,
             audioMode = audioMode,
+            voiceEffect = voiceEffect,
             outputFd = fileDescriptor,
-            mediaProjection = projection
+            mediaProjection = projection,
+            onMicAmplitude = { amp ->
+                facecamManager?.updateVoiceAmplitude(amp)
+            }
         ).also { it.start() }
 
         isRecording = true
 
         if (Settings.canDrawOverlays(this)) {
             val hasCameraPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-            facecamManager = FacecamOverlayManager(this, this)
+            facecamManager = FacecamOverlayManager(this, this).apply {
+                setMode(initialFacecamMode, hasCameraPerm)
+            }
 
-            val shouldShowCam = enableFacecam && hasCameraPerm
-            if (shouldShowCam) {
-                facecamManager?.show()
+            val initialLabel = when (initialFacecamMode) {
+                FacecamMode.CAT_AVATAR -> "🐱"
+                FacecamMode.REAL_CAMERA -> "📹"
+                FacecamMode.OFF -> "📷"
             }
 
             overlayManager = FloatingOverlayManager(
                 context = this,
-                onToggleFacecam = {
-                    val manager = facecamManager ?: return@FloatingOverlayManager false
-                    if (manager.isShowing) {
-                        manager.hide()
-                        false
-                    } else if (hasCameraPerm) {
-                        manager.show()
-                        true
-                    } else {
-                        false
+                onCycleFacecamMode = {
+                    val manager = facecamManager ?: return@FloatingOverlayManager "📷"
+                    val nextMode = when (manager.currentMode) {
+                        FacecamMode.OFF -> FacecamMode.CAT_AVATAR
+                        FacecamMode.CAT_AVATAR -> if (hasCameraPerm) FacecamMode.REAL_CAMERA else FacecamMode.OFF
+                        FacecamMode.REAL_CAMERA -> FacecamMode.OFF
+                    }
+                    manager.setMode(nextMode, hasCameraPerm)
+                    when (nextMode) {
+                        FacecamMode.CAT_AVATAR -> "🐱"
+                        FacecamMode.REAL_CAMERA -> "📹"
+                        FacecamMode.OFF -> "📷"
                     }
                 },
                 onSwitchCamera = { facecamManager?.switchCamera() },
@@ -163,7 +181,7 @@ class RecordService : LifecycleService() {
                     stopSelf()
                 }
             )
-            overlayManager?.show(initialFacecamActive = shouldShowCam)
+            overlayManager?.show(initialCamLabel = initialLabel)
         }
     }
 

@@ -37,7 +37,6 @@ class ScreenAvEncoder(
     private var audioTrackIndex = -1
     private var muxerStarted = false
 
-    // Normalisasi timestamp agar durasi video selalu mulai dari 0 detik
     private var firstVideoPtsUs = -1L
     private var lastVideoPtsUs = 0L
     private var firstAudioPtsUs = -1L
@@ -119,7 +118,7 @@ class ScreenAvEncoder(
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8192)
         }
 
-        audioEncoder = MediaCodec.createAudioEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+        audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
             configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             start()
         }

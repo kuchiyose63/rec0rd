@@ -5,11 +5,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
+import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.util.Size
@@ -35,6 +39,7 @@ import com.rec0rd.app.util.DeviceCapabilities
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -45,46 +50,81 @@ enum class FacecamMode {
 }
 
 class CutoutCanvasView(context: Context) : View(context) {
-    private var currentBitmap: Bitmap? = null
-    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val bitmapLock = Any()
+    private var displayBitmap: Bitmap? = null
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    private val bottomFadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+    }
     private val destRect = Rect()
+    private var lastGradientHeight = -1
 
-    fun updateFrame(bitmap: Bitmap) {
-        val old = currentBitmap
-        currentBitmap = bitmap
-        if (old != null && old != bitmap && !old.isRecycled) {
-            old.recycle()
+    init {
+        // Software layer ringan khusus untuk gradasi transparan DST_IN di tepi bawah
+        setLayerType(LAYER_TYPE_HARDWARE, null)
+    }
+
+    fun updateFromPixels(pixels: IntArray, w: Int, h: Int) {
+        synchronized(bitmapLock) {
+            var bmp = displayBitmap
+            if (bmp == null || bmp.isRecycled || bmp.width != w || bmp.height != h) {
+                bmp?.recycle()
+                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                displayBitmap = bmp
+            }
+            bmp.setPixels(pixels, 0, w, 0, 0, w, h)
         }
         postInvalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val bmp = currentBitmap ?: return
-        if (bmp.isRecycled || width <= 0 || height <= 0) return
+        if (width <= 0 || height <= 0) return
 
-        // Center-crop agar proporsi wajah selalu pas memenuhi area jendela
-        val viewRatio = width.toFloat() / height.toFloat()
-        val bmpRatio = bmp.width.toFloat() / bmp.height.toFloat()
-
-        if (bmpRatio > viewRatio) {
-            val scaledW = (height * bmpRatio).roundToInt()
-            val offsetX = (width - scaledW) / 2
-            destRect.set(offsetX, 0, offsetX + scaledW, height)
-        } else {
-            val scaledH = (width / bmpRatio).roundToInt()
-            val offsetY = (height - scaledH) / 2
-            destRect.set(0, offsetY, width, offsetY + scaledH)
+        if (lastGradientHeight != height) {
+            lastGradientHeight = height
+            bottomFadePaint.shader = LinearGradient(
+                0f,
+                height * 0.78f,
+                0f,
+                height.toFloat(),
+                Color.WHITE,
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
         }
 
-        canvas.drawBitmap(bmp, null, destRect, bitmapPaint)
+        val saveCount = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+        synchronized(bitmapLock) {
+            val bmp = displayBitmap
+            if (bmp != null && !bmp.isRecycled) {
+                val viewRatio = width.toFloat() / height.toFloat()
+                val bmpRatio = bmp.width.toFloat() / bmp.height.toFloat()
+
+                if (bmpRatio > viewRatio) {
+                    val scaledW = (height * bmpRatio).roundToInt()
+                    val offsetX = (width - scaledW) / 2
+                    destRect.set(offsetX, 0, offsetX + scaledW, height)
+                } else {
+                    val scaledH = (width / bmpRatio).roundToInt()
+                    val offsetY = (height - scaledH) / 2
+                    destRect.set(0, offsetY, width, offsetY + scaledH)
+                }
+                canvas.drawBitmap(bmp, null, destRect, bitmapPaint)
+            }
+        }
+        // Memudarkan potongan bawah tubuh secara halus agar menyatu dengan latar layar
+        canvas.drawRect(0f, height * 0.76f, width.toFloat(), height.toFloat(), bottomFadePaint)
+        canvas.restoreToCount(saveCount)
     }
 
     fun clear() {
-        currentBitmap?.let {
-            if (!it.isRecycled) it.recycle()
+        synchronized(bitmapLock) {
+            displayBitmap?.let {
+                if (!it.isRecycled) it.recycle()
+            }
+            displayBitmap = null
         }
-        currentBitmap = null
     }
 }
 
@@ -105,7 +145,15 @@ class FacecamOverlayManager(
     private var isFrontCamera = true
     private var isCircleShape = false
     private var sizeIndex = 0
-    private val widthRatios = listOf(0.20f, 0.26f, 0.32f)
+    private val widthRatios = listOf(0.21f, 0.27f, 0.33f)
+
+    // Reusable buffers untuk menghindari alokasi memori berulang (zero-lag)
+    private var pixelBuffer = IntArray(0)
+    private var rawMaskBuffer = FloatArray(0)
+    private var tempMaskBuffer = FloatArray(0)
+    private var blurredMaskBuffer = FloatArray(0)
+    private var prevMaskBuffer = FloatArray(0)
+    private var lastBufferSize = 0
 
     @Volatile
     private var lastProcessedMs = 0L
@@ -163,7 +211,11 @@ class FacecamOverlayManager(
         val (screenW, screenH) = DeviceCapabilities.getRealScreenSize(context)
         val baseShortSide = min(screenW, screenH)
         val w = (baseShortSide * widthRatios[sizeIndex]).roundToInt().coerceAtLeast(150)
-        val h = if (isCircleShape) w else (w * 1.30f).roundToInt()
+        val h = if (isCircleShape && currentMode == FacecamMode.FRAMELESS_CAMERA) {
+            w
+        } else {
+            (w * 1.32f).roundToInt()
+        }
         return Pair(w, h)
     }
 
@@ -182,7 +234,7 @@ class FacecamOverlayManager(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = 28
+            x = 24
             y = 180
         }
 
@@ -231,13 +283,11 @@ class FacecamOverlayManager(
         windowManager.updateViewLayout(container, params)
 
         if (currentMode == FacecamMode.CUTOUT_CAMERA) {
-            // Transparan total tanpa bingkai kotak agar menyatu langsung dengan layar
             container.setBackgroundColor(Color.TRANSPARENT)
             container.clipToOutline = false
             container.elevation = 0f
             container.foreground = null
         } else {
-            // Mode Frameless: sudut membulat bersih dengan garis tepi sangat tipis
             container.setBackgroundColor(Color.TRANSPARENT)
             container.clipToOutline = true
             container.elevation = 8f
@@ -299,7 +349,7 @@ class FacecamOverlayManager(
 
                 @Suppress("DEPRECATION")
                 val analysis = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(240, 320))
+                    .setTargetResolution(Size(360, 480))
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
@@ -321,10 +371,20 @@ class FacecamOverlayManager(
         }, ContextCompat.getMainExecutor(context))
     }
 
+    private fun ensureReusableBuffers(totalPixels: Int) {
+        if (lastBufferSize != totalPixels) {
+            lastBufferSize = totalPixels
+            pixelBuffer = IntArray(totalPixels)
+            rawMaskBuffer = FloatArray(totalPixels)
+            tempMaskBuffer = FloatArray(totalPixels)
+            blurredMaskBuffer = FloatArray(totalPixels)
+            prevMaskBuffer = FloatArray(totalPixels)
+        }
+    }
+
     private fun processCutoutFrame(segClient: Segmenter, imageProxy: ImageProxy) {
         val now = System.currentTimeMillis()
-        // Batasi maksimal ~24 FPS (42ms) agar CPU tetap adem & UI responsif
-        if (isProcessingFrame || now - lastProcessedMs < 42L) {
+        if (isProcessingFrame || now - lastProcessedMs < 40L) {
             imageProxy.close()
             return
         }
@@ -348,22 +408,42 @@ class FacecamOverlayManager(
                 maskBuf.rewind()
 
                 if (maskW == w && maskH == h) {
-                    val pixels = IntArray(w * h)
-                    uprightBmp.getPixels(pixels, 0, w, 0, 0, w, h)
+                    val total = w * h
+                    ensureReusableBuffers(total)
+                    uprightBmp.getPixels(pixelBuffer, 0, w, 0, 0, w, h)
 
-                    for (i in pixels.indices) {
+                    // 1. Kurva Smoothstep untuk transisi alpha rambut & bahu yang lembut
+                    for (i in 0 until total) {
                         val conf = maskBuf.float
-                        if (conf < 0.35f) {
-                            pixels[i] = Color.TRANSPARENT
-                        } else if (conf < 0.72f) {
-                            val alpha = (((conf - 0.35f) / 0.37f) * 255f).toInt().coerceIn(0, 255)
-                            pixels[i] = (alpha shl 24) or (pixels[i] and 0x00FFFFFF)
+                        val t = ((conf - 0.36f) / 0.44f).coerceIn(0f, 1f)
+                        rawMaskBuffer[i] = t * t * (3f - 2f * t)
+                    }
+
+                    // 2. Separable Box Blur (radius 2) untuk menghilangkan tepi bergerigi
+                    featherMask(rawMaskBuffer, tempMaskBuffer, blurredMaskBuffer, w, h, radius = 2)
+
+                    // 3. Temporal smoothing & anti-halo tepi luar
+                    for (i in 0 until total) {
+                        val smoothed = blurredMaskBuffer[i] * 0.74f + prevMaskBuffer[i] * 0.26f
+                        prevMaskBuffer[i] = smoothed
+
+                        val alpha = (smoothed * 255f).roundToInt().coerceIn(0, 255)
+                        if (alpha <= 4) {
+                            pixelBuffer[i] = Color.TRANSPARENT
+                        } else if (alpha >= 248) {
+                            pixelBuffer[i] = (0xFF shl 24) or (pixelBuffer[i] and 0x00FFFFFF)
+                        } else {
+                            // Sedikit kurangi kecerahan piksel pinggiran agar tidak muncul halo putih dari tembok latar
+                            val rgb = pixelBuffer[i]
+                            val edgeFactor = 0.85f + 0.15f * (alpha / 255f)
+                            val r = (((rgb shr 16) and 0xFF) * edgeFactor).toInt()
+                            val g = (((rgb shr 8) and 0xFF) * edgeFactor).toInt()
+                            val b = ((rgb and 0xFF) * edgeFactor).toInt()
+                            pixelBuffer[i] = (alpha shl 24) or (r shl 16) or (g shl 8) or b
                         }
                     }
 
-                    val cutoutBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    cutoutBmp.setPixels(pixels, 0, w, 0, 0, w, h)
-                    cutoutView?.updateFrame(cutoutBmp)
+                    cutoutView?.updateFromPixels(pixelBuffer, w, h)
                 }
                 uprightBmp.recycle()
             }
@@ -373,6 +453,41 @@ class FacecamOverlayManager(
             .addOnCompleteListener {
                 isProcessingFrame = false
             }
+    }
+
+    private fun featherMask(
+        src: FloatArray,
+        temp: FloatArray,
+        dst: FloatArray,
+        w: Int,
+        h: Int,
+        radius: Int
+    ) {
+        val window = (radius * 2 + 1).toFloat()
+        // Pass horizontal
+        for (y in 0 until h) {
+            val rowOffset = y * w
+            for (x in 0 until w) {
+                var sum = 0f
+                for (dx in -radius..radius) {
+                    val sx = (x + dx).coerceIn(0, w - 1)
+                    sum += src[rowOffset + sx]
+                }
+                temp[rowOffset + x] = sum / window
+            }
+        }
+        // Pass vertikal
+        for (y in 0 until h) {
+            val rowOffset = y * w
+            for (x in 0 until w) {
+                var sum = 0f
+                for (dy in -radius..radius) {
+                    val sy = (y + dy).coerceIn(0, h - 1)
+                    sum += temp[sy * w + x]
+                }
+                dst[rowOffset + x] = sum / window
+            }
+        }
     }
 
     private fun extractUprightBitmap(imageProxy: ImageProxy, mirror: Boolean): Bitmap? {
@@ -427,11 +542,13 @@ class FacecamOverlayManager(
         previewView = null
         cutoutView = null
         isProcessingFrame = false
+        lastBufferSize = 0
     }
 
     fun switchCamera() {
         if (currentMode == FacecamMode.OFF) return
         isFrontCamera = !isFrontCamera
+        lastBufferSize = 0
         if (currentMode == FacecamMode.FRAMELESS_CAMERA) {
             bindFramelessCamera()
         } else {

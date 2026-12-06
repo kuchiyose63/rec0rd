@@ -18,7 +18,6 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Gravity
-import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
@@ -36,6 +35,7 @@ import com.rec0rd.app.engine.audio.VoiceEffect
 import com.rec0rd.app.overlay.FacecamMode
 import com.rec0rd.app.service.RecordService
 import com.rec0rd.app.ui.editor.VideoEditorActivity
+import com.rec0rd.app.util.AppChangelog
 import com.rec0rd.app.util.DeviceCapabilities
 import com.rec0rd.app.util.ResolutionOption
 import java.util.Locale
@@ -125,7 +125,7 @@ class MainActivity : ComponentActivity() {
                 putExtra(RecordService.EXTRA_FLOATING_LABELS, floatingShowLabels)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
-            btnToggleRecord.text = "Hentikan Rekaman"
+            btnToggleRecord.text = "⏹ Hentikan Rekaman"
             moveTaskToBack(true)
         }
     }
@@ -156,8 +156,8 @@ class MainActivity : ComponentActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "rec0rd!"
-            textSize = 30f
+            text = "rec0rd! ${AppChangelog.CURRENT_VERSION}"
+            textSize = 28f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         }
@@ -168,11 +168,35 @@ class MainActivity : ComponentActivity() {
             textSize = 12.5f
             setTextColor(Color.LTGRAY)
             gravity = Gravity.CENTER
-            setPadding(0, 6, 0, 20)
+            setPadding(0, 6, 0, 12)
+        }
+
+        val btnChangelog = Button(this).apply {
+            text = "📜 Riwayat Versi & Changelog (${AppChangelog.CURRENT_VERSION})"
+            textSize = 12f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#00E5FF"))
+            setPadding(28, 10, 28, 10)
+            minHeight = 0
+            minimumHeight = 0
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1E2230"))
+                cornerRadius = 50f
+                setStroke(2, Color.parseColor("#3300E5FF"))
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 20 }
+            layoutParams = lp
+            setOnClickListener {
+                AppChangelog.showDialog(this@MainActivity)
+            }
         }
 
         layout.addView(title)
         layout.addView(subtitle)
+        layout.addView(btnChangelog)
 
         // 1. Pengaturan Resolusi & FPS (Adaptif Perangkat)
         val videoCard = createCardContainer()
@@ -358,7 +382,6 @@ class MainActivity : ComponentActivity() {
         }
         menuCard.addView(rgMenuAlpha)
 
-        // Panduan Fungsi Ikon
         val tvLegend = TextView(this).apply {
             text = """
                 Panduan Fungsi Tombol Melayang:
@@ -553,7 +576,6 @@ class MainActivity : ComponentActivity() {
                         val sizeBytes = cursor.getLong(sizeCol)
                         val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
 
-                        // Cadangan baca metadata langsung jika kolom MediaStore kosong
                         if (vidW <= 0 || vidH <= 0 || durMs <= 0L) {
                             try {
                                 val retriever = MediaMetadataRetriever()
@@ -626,7 +648,6 @@ class MainActivity : ComponentActivity() {
                 setPadding(0, 6, 0, 14)
             }
 
-            // Baris 3 Tombol Aksi Langsung: Putar/Edit, Bagikan, Hapus
             val actionRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.END

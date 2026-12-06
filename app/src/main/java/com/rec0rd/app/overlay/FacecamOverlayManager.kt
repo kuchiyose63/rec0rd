@@ -114,21 +114,24 @@ class FacecamOverlayManager(
     private var isFrontCamera = true
     private var isCircleShape = false
     private var sizeIndex = 0
-    private val widthRatios = listOf(0.21f, 0.27f, 0.33f)
+    private val widthRatios = listOf(0.22f, 0.28f, 0.34f)
 
-    // Precomputed Smoothstep LUT (0..255 -> 0..255) untuk transisi tepi lembut tanpa hitung ulang per piksel
-    private val smoothstepLut = IntArray(256) { idx ->
+    // LUT dengan pemangkasan halo latar (mulai dari confidence 0.50f agar pinggiran tembok terbuang)
+    private val alphaLut = IntArray(256) { idx ->
         val conf = idx / 255f
-        val t = ((conf - 0.35f) / 0.45f).coerceIn(0f, 1f)
+        val t = ((conf - 0.50f) / 0.42f).coerceIn(0f, 1f)
         val smooth = t * t * (3f - 2f * t)
         (smooth * 255f).roundToInt().coerceIn(0, 255)
     }
 
-    // Reusable integer buffers (zero-allocation & zero floating-point blur loop)
+    // Buffer daur ulang (zero-allocation per frame)
     private var pixelBuffer = IntArray(0)
     private var rawAlphaBuffer = IntArray(0)
+    private var tempAlphaBuffer = IntArray(0)
+    private var blurAlphaBuffer = IntArray(0)
     private var prevAlphaBuffer = IntArray(0)
     private var rowFadeLut = IntArray(0)
+    private var colFadeLut = IntArray(0)
     private var lastBufferW = 0
     private var lastBufferH = 0
 
@@ -187,7 +190,7 @@ class FacecamOverlayManager(
     private fun computeDimensions(): Pair<Int, Int> {
         val (screenW, screenH) = DeviceCapabilities.getRealScreenSize(context)
         val baseShortSide = min(screenW, screenH)
-        val w = (baseShortSide * widthRatios[sizeIndex]).roundToInt().coerceAtLeast(150)
+        val w = (baseShortSide * widthRatios[sizeIndex]).roundToInt().coerceAtLeast(156)
         val h = if (isCircleShape && currentMode == FacecamMode.FRAMELESS_CAMERA) {
             w
         } else {
@@ -324,10 +327,9 @@ class FacecamOverlayManager(
                 cameraProvider = provider
                 provider.unbindAll()
 
-                // Resolusi analisis ringkas (256x340) untuk kecepatan tinggi; GPU bilinear otomatis menghaluskan tampilan
                 @Suppress("DEPRECATION")
                 val analysis = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(256, 340))
+                    .setTargetResolution(Size(320, 426))
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
@@ -356,16 +358,30 @@ class FacecamOverlayManager(
             val total = w * h
             pixelBuffer = IntArray(total)
             rawAlphaBuffer = IntArray(total)
+            tempAlphaBuffer = IntArray(total)
+            blurAlphaBuffer = IntArray(total)
             prevAlphaBuffer = IntArray(total)
 
-            // Tabel gradasi bawah (22% bagian terbawah memudar lembut 256 -> 0) tanpa saveLayer
-            val fadeStart = (h * 0.78f).toInt()
-            val fadeSpan = (h - fadeStart).coerceAtLeast(1)
+            // Pudaran bawah 24% agar torso melebur lembut ke latar layar
+            val fadeStartY = (h * 0.76f).toInt()
+            val fadeSpanY = (h - fadeStartY).coerceAtLeast(1)
             rowFadeLut = IntArray(h) { y ->
-                if (y <= fadeStart) {
+                if (y <= fadeStartY) {
                     256
                 } else {
-                    val ratio = 1f - ((y - fadeStart).toFloat() / fadeSpan.toFloat())
+                    val ratio = 1f - ((y - fadeStartY).toFloat() / fadeSpanY.toFloat())
+                    (ratio * ratio * 256f).roundToInt().coerceIn(0, 256)
+                }
+            }
+
+            // Pudaran tepi kiri & kanan 7% agar bahu yang menyentuh sisi kamera tidak terpotong garis lurus
+            val sideMargin = (w * 0.07f).toInt().coerceAtLeast(1)
+            colFadeLut = IntArray(w) { x ->
+                val distEdge = min(x, w - 1 - x)
+                if (distEdge >= sideMargin) {
+                    256
+                } else {
+                    val ratio = distEdge.toFloat() / sideMargin.toFloat()
                     (ratio * ratio * 256f).roundToInt().coerceIn(0, 256)
                 }
             }
@@ -374,7 +390,7 @@ class FacecamOverlayManager(
 
     private fun processCutoutFrame(segClient: Segmenter, imageProxy: ImageProxy) {
         val now = System.currentTimeMillis()
-        if (isProcessingFrame || now - lastProcessedMs < 33L) {
+        if (isProcessingFrame || now - lastProcessedMs < 35L) {
             imageProxy.close()
             return
         }
@@ -402,46 +418,37 @@ class FacecamOverlayManager(
                     ensureReusableBuffers(w, h)
                     uprightBmp.getPixels(pixelBuffer, 0, w, 0, 0, w, h)
 
-                    // 1. Konversi masker ML Kit ke alpha 0..255 via LUT
                     for (i in 0 until total) {
                         val idx = (maskBuf.float * 255f).toInt().coerceIn(0, 255)
-                        rawAlphaBuffer[i] = smoothstepLut[idx]
+                        rawAlphaBuffer[i] = alphaLut[idx]
                     }
 
-                    // 2. Satu pass fast cross-feathering + temporal anti-flicker + bottom fade
+                    // 2-pass O(1) sliding-window box blur (radius 4) untuk transisi rambut & bahu yang lembut
+                    fastBoxBlurHorizontal(rawAlphaBuffer, tempAlphaBuffer, w, h, radius = 4)
+                    fastBoxBlurVertical(tempAlphaBuffer, blurAlphaBuffer, w, h, radius = 4)
+
                     for (y in 0 until h) {
                         val rowOffset = y * w
-                        val rowFade = rowFadeLut[y]
-                        val upOffset = if (y > 0) (y - 1) * w else rowOffset
-                        val downOffset = if (y + 1 < h) (y + 1) * w else rowOffset
-
+                        val rFade = rowFadeLut[y]
                         for (x in 0 until w) {
                             val i = rowOffset + x
-                            val c = rawAlphaBuffer[i]
+                            val smoothed = (blurAlphaBuffer[i] * 3 + prevAlphaBuffer[i]) shr 2
+                            prevAlphaBuffer[i] = smoothed
 
-                            val feathered = if (c == 0 || c == 255) {
-                                c
-                            } else {
-                                val l = if (x > 0) rawAlphaBuffer[i - 1] else c
-                                val r = if (x + 1 < w) rawAlphaBuffer[i + 1] else c
-                                val u = rawAlphaBuffer[upOffset + x]
-                                val d = rawAlphaBuffer[downOffset + x]
-                                (c * 4 + l + r + u + d) shr 3
-                            }
+                            val edgeFade = (rFade * colFadeLut[x]) shr 8
+                            val finalAlpha = (smoothed * edgeFade) shr 8
 
-                            val blended = (feathered * 3 + prevAlphaBuffer[i]) shr 2
-                            prevAlphaBuffer[i] = blended
-
-                            val finalAlpha = (blended * rowFade) shr 8
-                            if (finalAlpha <= 4) {
+                            if (finalAlpha <= 5) {
                                 pixelBuffer[i] = Color.TRANSPARENT
-                            } else if (finalAlpha >= 248) {
+                            } else if (finalAlpha >= 246) {
                                 pixelBuffer[i] = (0xFF shl 24) or (pixelBuffer[i] and 0x00FFFFFF)
                             } else {
+                                // Redam bias cahaya latar belakang pada piksel pinggiran rambut/bahu
                                 val rgb = pixelBuffer[i]
-                                val r = (((rgb shr 16) and 0xFF) * 228) shr 8
-                                val g = (((rgb shr 8) and 0xFF) * 228) shr 8
-                                val b = ((rgb and 0xFF) * 228) shr 8
+                                val dim = 205 + ((finalAlpha * 50) shr 8)
+                                val r = (((rgb shr 16) and 0xFF) * dim) shr 8
+                                val g = (((rgb shr 8) and 0xFF) * dim) shr 8
+                                val b = ((rgb and 0xFF) * dim) shr 8
                                 pixelBuffer[i] = (finalAlpha shl 24) or (r shl 16) or (g shl 8) or b
                             }
                         }
@@ -457,6 +464,39 @@ class FacecamOverlayManager(
             .addOnCompleteListener {
                 isProcessingFrame = false
             }
+    }
+
+    private fun fastBoxBlurHorizontal(src: IntArray, dst: IntArray, w: Int, h: Int, radius: Int) {
+        val window = radius * 2 + 1
+        for (y in 0 until h) {
+            val row = y * w
+            var sum = src[row] * (radius + 1)
+            for (i in 1..radius) {
+                sum += src[row + min(i, w - 1)]
+            }
+            for (x in 0 until w) {
+                dst[row + x] = sum / window
+                val addIdx = min(x + radius + 1, w - 1)
+                val subIdx = (x - radius).coerceAtLeast(0)
+                sum += src[row + addIdx] - src[row + subIdx]
+            }
+        }
+    }
+
+    private fun fastBoxBlurVertical(src: IntArray, dst: IntArray, w: Int, h: Int, radius: Int) {
+        val window = radius * 2 + 1
+        for (x in 0 until w) {
+            var sum = src[x] * (radius + 1)
+            for (i in 1..radius) {
+                sum += src[min(i, h - 1) * w + x]
+            }
+            for (y in 0 until h) {
+                dst[y * w + x] = sum / window
+                val addIdx = min(y + radius + 1, h - 1)
+                val subIdx = (y - radius).coerceAtLeast(0)
+                sum += src[addIdx * w + x] - src[subIdx * w + x]
+            }
+        }
     }
 
     private fun extractUprightBitmap(imageProxy: ImageProxy, mirror: Boolean): Bitmap? {

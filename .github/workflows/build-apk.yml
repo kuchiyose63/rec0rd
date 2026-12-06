@@ -16,8 +16,12 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Ensure Gradle Configs
+      - name: Fix Folder & Gradle Configs
         run: |
+          if [ -d "rec0rd/app" ]; then
+            cp -rn rec0rd/app/* app/ || true
+          fi
+
           cat << 'EOF' > settings.gradle.kts
           pluginManagement {
               repositories {

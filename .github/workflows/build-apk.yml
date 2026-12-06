@@ -1,9 +1,12 @@
-name: Build rec0rd! APK
+name: Build & Sync rec0rd! APK
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -18,7 +21,7 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Clean & Generate Complete rec0rd! Engine
+      - name: Generate & Organize Project Files
         run: |
           rm -rf rec0rd
           find app -depth -name "*[[:space:]]*" -exec bash -c '
@@ -755,7 +758,6 @@ jobs:
               }
 
               fun updateAmplitude(amplitude: Float) {
-                  // Smooth transisi mulut membuka-tutup
                   mouthOpenRatio = mouthOpenRatio * 0.4f + amplitude * 0.6f
                   headBounce = mouthOpenRatio * 10f
                   postInvalidate()
@@ -768,7 +770,6 @@ jobs:
                   val cx = w / 2f
                   val cy = h / 2f
 
-                  // Background gaming neon ungu-biru
                   bgPaint.shader = LinearGradient(
                       0f, 0f, w, h,
                       Color.parseColor("#2A0845"),
@@ -783,7 +784,6 @@ jobs:
                   val headR = w * 0.30f
                   val headY = cy + h * 0.05f
 
-                  // Telinga kiri & kanan
                   val leftEar = Path().apply {
                       moveTo(cx - headR * 0.85f, headY - headR * 0.45f)
                       lineTo(cx - headR * 0.95f, headY - headR * 1.25f)
@@ -799,7 +799,6 @@ jobs:
                   canvas.drawPath(leftEar, furPaint)
                   canvas.drawPath(rightEar, furPaint)
 
-                  // Dalam telinga pink
                   val leftInner = Path().apply {
                       moveTo(cx - headR * 0.78f, headY - headR * 0.52f)
                       lineTo(cx - headR * 0.85f, headY - headR * 1.08f)
@@ -815,16 +814,13 @@ jobs:
                   canvas.drawPath(leftInner, innerEarPaint)
                   canvas.drawPath(rightInner, innerEarPaint)
 
-                  // Badan & Kepala Kucing
                   canvas.drawOval(cx - headR * 0.85f, headY + headR * 0.5f, cx + headR * 0.85f, h * 1.15f, furPaint)
                   canvas.drawCircle(cx, headY, headR, furPaint)
 
-                  // Garis belang dahi
                   canvas.drawLine(cx, headY - headR * 0.92f, cx, headY - headR * 0.55f, darkFurPaint)
                   canvas.drawLine(cx - headR * 0.22f, headY - headR * 0.85f, cx - headR * 0.15f, headY - headR * 0.58f, darkFurPaint)
                   canvas.drawLine(cx + headR * 0.22f, headY - headR * 0.85f, cx + headR * 0.15f, headY - headR * 0.58f, darkFurPaint)
 
-                  // Headset Gaming + LED Biru
                   val hsRect = RectF(cx - headR * 1.12f, headY - headR * 1.12f, cx + headR * 1.12f, headY + headR * 0.9f)
                   canvas.drawArc(hsRect, 185f, 170f, false, headsetPaint)
                   val earCupPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1E1E24") }
@@ -833,7 +829,6 @@ jobs:
                   canvas.drawRoundRect(cx - headR * 1.20f, headY - headR * 0.28f, cx - headR * 0.97f, headY + headR * 0.28f, 12f, 12f, neonBluePaint)
                   canvas.drawRoundRect(cx + headR * 0.97f, headY - headR * 0.28f, cx + headR * 1.20f, headY + headR * 0.28f, 12f, 12f, neonBluePaint)
 
-                  // Kacamata Bulat
                   val eyeOffsetX = headR * 0.38f
                   val eyeY = headY - headR * 0.12f
                   val lensR = headR * 0.26f
@@ -843,7 +838,6 @@ jobs:
                   canvas.drawCircle(cx + eyeOffsetX, eyeY, lensR, glassesPaint)
                   canvas.drawLine(cx - eyeOffsetX + lensR, eyeY, cx + eyeOffsetX - lensR, eyeY, glassesPaint)
 
-                  // Hidung
                   val noseY = headY + headR * 0.18f
                   val nosePath = Path().apply {
                       moveTo(cx - 10f, noseY)
@@ -853,21 +847,18 @@ jobs:
                   }
                   canvas.drawPath(nosePath, innerEarPaint)
 
-                  // Mulut Reaktif Suara
                   val mouthY = noseY + 14f
                   val openH = 6f + (mouthOpenRatio * headR * 0.42f)
                   val mouthRect = RectF(cx - headR * 0.28f, mouthY, cx + headR * 0.28f, mouthY + openH)
                   canvas.drawArc(mouthRect, 0f, 180f, true, mouthPaint)
 
                   if (mouthOpenRatio > 0.15f) {
-                      // Lidah & taring kecil saat bicara
                       val tongueRect = RectF(cx - headR * 0.14f, mouthY + openH * 0.45f, cx + headR * 0.14f, mouthY + openH * 0.95f)
                       canvas.drawOval(tongueRect, tonguePaint)
                       canvas.drawCircle(cx - headR * 0.16f, mouthY + 4f, 4f, toothPaint)
                       canvas.drawCircle(cx + headR * 0.16f, mouthY + 4f, 4f, toothPaint)
                   }
 
-                  // Kumis Kucing
                   canvas.drawLine(cx - headR * 0.45f, mouthY, cx - headR * 0.95f, mouthY - 8f, whiskerPaint)
                   canvas.drawLine(cx - headR * 0.45f, mouthY + 8f, cx - headR * 0.95f, mouthY + 12f, whiskerPaint)
                   canvas.drawLine(cx + headR * 0.45f, mouthY, cx + headR * 0.95f, mouthY - 8f, whiskerPaint)
@@ -1764,7 +1755,6 @@ jobs:
                   layout.addView(title)
                   layout.addView(subtitle)
 
-                  // 1. Pilihan Facecam
                   layout.addView(createSectionTitle("Mode Facecam:"))
                   val rgCam = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
                   val camOptions = listOf(
@@ -1783,7 +1773,6 @@ jobs:
                   }
                   layout.addView(rgCam)
 
-                  // 2. Pilihan Sumber Audio
                   layout.addView(createSectionTitle("Sumber Audio:"))
                   val rgAudio = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
                   val audioOptions = listOf(
@@ -1803,7 +1792,6 @@ jobs:
                   }
                   layout.addView(rgAudio)
 
-                  // 3. Pilihan Efek Suara Mikrofon
                   layout.addView(createSectionTitle("Efek Suara (Voice Changer):"))
                   val rgFx = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
                   val fxOptions = listOf(
@@ -1910,6 +1898,16 @@ jobs:
               }
           }
           EOF
+
+      - name: Push Organized Source Files to Repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add settings.gradle.kts build.gradle.kts app/
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: sync organized Kotlin & Gradle source files [skip ci]"
+            git push
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3

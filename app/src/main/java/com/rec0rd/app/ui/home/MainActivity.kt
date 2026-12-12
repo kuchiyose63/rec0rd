@@ -8,7 +8,9 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadataRetriever
 import android.media.projection.MediaProjectionManager
@@ -18,8 +20,10 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -27,13 +31,18 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.content.ContextCompat
 import com.rec0rd.app.engine.audio.AudioMode
 import com.rec0rd.app.engine.audio.VoiceEffect
 import com.rec0rd.app.overlay.FacecamMode
 import com.rec0rd.app.service.RecordService
+import com.rec0rd.app.ui.OpenSourceLicensesScreen
 import com.rec0rd.app.ui.editor.VideoEditorActivity
 import com.rec0rd.app.util.AppChangelog
 import com.rec0rd.app.util.DeviceCapabilities
@@ -52,7 +61,10 @@ data class RecordedVideoItem(
 
 class MainActivity : ComponentActivity() {
 
+    private lateinit var scrollView: ScrollView
+    private lateinit var licensesContainer: FrameLayout
     private lateinit var btnToggleRecord: Button
+    private lateinit var galleryHeader: TextView
     private lateinit var galleryContainer: LinearLayout
     private lateinit var rgFps: RadioGroup
     private lateinit var tvBitrateHint: TextView
@@ -73,6 +85,13 @@ class MainActivity : ComponentActivity() {
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("rec0rd_prefs", Context.MODE_PRIVATE) }
+    private val accentTint by lazy { ColorStateList.valueOf(Color.parseColor("#00E5FF")) }
+
+    private val backCallback = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            closeLicensesScreen()
+        }
+    }
 
     private val overlayPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -125,7 +144,7 @@ class MainActivity : ComponentActivity() {
                 putExtra(RecordService.EXTRA_FLOATING_LABELS, floatingShowLabels)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
-            btnToggleRecord.text = "⏹ Hentikan Rekaman"
+            updateRecordButtonState(true)
             moveTaskToBack(true)
         }
     }
@@ -141,287 +160,94 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        onBackPressedDispatcher.addCallback(this, backCallback)
 
         supportedResolutions = DeviceCapabilities.getSupportedResolutions(this)
         loadSavedPreferences()
 
-        val scrollView = ScrollView(this).apply {
+        val rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#121212"))
+        }
+
+        scrollView = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#121212"))
+            isFillViewport = true
         }
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(40, 48, 40, 56)
+            setPadding(36, 44, 36, 56)
+        }
+
+        // --- HEADER APLIKASI ---
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
         }
 
         val title = TextView(this).apply {
-            text = "rec0rd! ${AppChangelog.CURRENT_VERSION}"
+            text = "rec0rd!"
             textSize = 28f
+            setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
         }
+
+        val versionBadge = TextView(this).apply {
+            text = AppChangelog.CURRENT_VERSION
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00E5FF"))
+            setPadding(16, 4, 16, 4)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1D2B36"))
+                cornerRadius = 50f
+                setStroke(2, Color.parseColor("#4400E5FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = 14 }
+        }
+
+        titleRow.addView(title)
+        titleRow.addView(versionBadge)
 
         val maxRes = supportedResolutions.first()
         val subtitle = TextView(this).apply {
-            text = "Deteksi Layar Maks: ${maxRes.width}×${maxRes.height} • Dual Audio • Facecam"
+            text = "Layar Maks: ${maxRes.width}×${maxRes.height} • Dual Audio • Facecam"
             textSize = 12.5f
-            setTextColor(Color.LTGRAY)
+            setTextColor(Color.parseColor("#90A4AE"))
             gravity = Gravity.CENTER
-            setPadding(0, 6, 0, 12)
+            setPadding(0, 6, 0, 18)
         }
 
-        val btnChangelog = Button(this).apply {
-            text = "📜 Riwayat Versi & Changelog (${AppChangelog.CURRENT_VERSION})"
-            textSize = 12f
+        layout.addView(titleRow)
+        layout.addView(subtitle)
+
+        // --- BARIS TOMBOL AKSI UTAMA (REKAM + PINTASAN GALERI) ---
+        val primaryActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 12 }
+        }
+
+        btnToggleRecord = Button(this).apply {
+            textSize = 15f
             isAllCaps = false
-            setTextColor(Color.parseColor("#00E5FF"))
-            setPadding(28, 10, 28, 10)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(24, 24, 24, 24)
             minHeight = 0
             minimumHeight = 0
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1E2230"))
-                cornerRadius = 50f
-                setStroke(2, Color.parseColor("#3300E5FF"))
-            }
-            val lp = LinearLayout.LayoutParams(
+            layoutParams = LinearLayout.LayoutParams(
+                0,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 20 }
-            layoutParams = lp
-            setOnClickListener {
-                AppChangelog.showDialog(this@MainActivity)
-            }
-        }
-
-        layout.addView(title)
-        layout.addView(subtitle)
-        layout.addView(btnChangelog)
-
-        // 1. Pengaturan Resolusi & FPS (Adaptif Perangkat)
-        val videoCard = createCardContainer()
-        videoCard.addView(createCardHeader("1. Resolusi & FPS Video"))
-
-        val rgRes = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
-        supportedResolutions.forEachIndexed { idx, resOption ->
-            rgRes.addView(RadioButton(this).apply {
-                text = resOption.label
-                setTextColor(Color.WHITE)
-                id = 4000 + idx
-                isChecked = (idx == selectedResolutionIndex)
-                setOnClickListener {
-                    selectedResolutionIndex = idx
-                    savePreferences()
-                    rebuildFpsOptions()
-                }
-            })
-        }
-        videoCard.addView(rgRes)
-
-        videoCard.addView(TextView(this).apply {
-            text = "Frame Rate (FPS):"
-            textSize = 13.5f
-            setTextColor(Color.parseColor("#B0BEC5"))
-            setPadding(0, 14, 0, 4)
-        })
-
-        rgFps = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
-        videoCard.addView(rgFps)
-
-        tvBitrateHint = TextView(this).apply {
-            textSize = 12f
-            setTextColor(Color.parseColor("#80CBC4"))
-            setPadding(0, 8, 0, 0)
-        }
-        videoCard.addView(tvBitrateHint)
-        rebuildFpsOptions()
-
-        layout.addView(videoCard)
-
-        // 2. Pengaturan Facecam
-        val camCard = createCardContainer()
-        camCard.addView(createCardHeader("2. Mode Facecam (Ketuk Jendela untuk Ubah Ukuran)"))
-
-        val rgCam = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
-        listOf(
-            Pair("❌ Matikan Facecam", FacecamMode.OFF),
-            Pair("📹 Kamera Asli Tanpa Bingkai (Frameless)", FacecamMode.FRAMELESS_CAMERA),
-            Pair("✨ Kamera Potong Latar (Auto Cutout)", FacecamMode.CUTOUT_CAMERA)
-        ).forEachIndexed { idx, (label, mode) ->
-            rgCam.addView(RadioButton(this).apply {
-                text = label
-                setTextColor(Color.WHITE)
-                id = 1000 + idx
-                isChecked = (mode == selectedFacecamMode)
-                setOnClickListener {
-                    selectedFacecamMode = mode
-                    savePreferences()
-                }
-            })
-        }
-        camCard.addView(rgCam)
-        layout.addView(camCard)
-
-        // 3. Pengaturan Audio & Efek Suara
-        val audioCard = createCardContainer()
-        audioCard.addView(createCardHeader("3. Sumber Audio & Efek Suara"))
-
-        val rgAudio = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
-        listOf(
-            Pair("🔊 Internal + Mikrofon", AudioMode.INTERNAL_AND_MIC),
-            Pair("🎮 Audio Internal Saja", AudioMode.INTERNAL_ONLY),
-            Pair("🎙️ Mikrofon Saja", AudioMode.MIC_ONLY),
-            Pair("🔇 Tanpa Suara (Mute)", AudioMode.MUTE)
-        ).forEachIndexed { idx, (label, mode) ->
-            rgAudio.addView(RadioButton(this).apply {
-                text = label
-                setTextColor(Color.WHITE)
-                id = 2000 + idx
-                isChecked = (mode == selectedAudioMode)
-                setOnClickListener {
-                    selectedAudioMode = mode
-                    savePreferences()
-                }
-            })
-        }
-        audioCard.addView(rgAudio)
-
-        audioCard.addView(TextView(this).apply {
-            text = "Efek Suara Mikrofon:"
-            textSize = 13.5f
-            setTextColor(Color.parseColor("#B0BEC5"))
-            setPadding(0, 14, 0, 4)
-        })
-
-        val rgFx = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
-        listOf(
-            Pair("Normal (Asli)", VoiceEffect.NORMAL),
-            Pair("🐱 Imut / Tinggi", VoiceEffect.CAT_HIGH),
-            Pair("🦍 Deep / Berat", VoiceEffect.DEEP_BASS),
-            Pair("🤖 Robot", VoiceEffect.ROBOT)
-        ).forEachIndexed { idx, (label, fx) ->
-            rgFx.addView(RadioButton(this).apply {
-                text = label
-                setTextColor(Color.WHITE)
-                id = 3000 + idx
-                isChecked = (fx == selectedVoiceEffect)
-                setOnClickListener {
-                    selectedVoiceEffect = fx
-                    savePreferences()
-                }
-            })
-        }
-        audioCard.addView(rgFx)
-        layout.addView(audioCard)
-
-        // 4. Pengaturan & Panduan Floating Menu
-        val menuCard = createCardContainer()
-        menuCard.addView(createCardHeader("4. Pengaturan Floating Menu"))
-
-        val cbShowFloating = CheckBox(this).apply {
-            text = "Tampilkan Tombol Melayang Saat Rekam"
-            setTextColor(Color.WHITE)
-            isChecked = floatingEnabled
-            setOnCheckedChangeListener { _, checked ->
-                floatingEnabled = checked
-                savePreferences()
-            }
-        }
-        menuCard.addView(cbShowFloating)
-
-        val cbShowLabels = CheckBox(this).apply {
-            text = "Tampilkan Nama Fungsi di Bawah Ikon"
-            setTextColor(Color.WHITE)
-            isChecked = floatingShowLabels
-            setOnCheckedChangeListener { _, checked ->
-                floatingShowLabels = checked
-                savePreferences()
-            }
-        }
-        menuCard.addView(cbShowLabels)
-
-        menuCard.addView(TextView(this).apply {
-            text = "Ukuran Tombol Melayang:"
-            textSize = 13f
-            setTextColor(Color.parseColor("#B0BEC5"))
-            setPadding(0, 10, 0, 2)
-        })
-        val rgMenuSize = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
-        listOf(Pair("Kecil", 34), Pair("Sedang", 40), Pair("Besar", 48)).forEachIndexed { idx, (lbl, dp) ->
-            rgMenuSize.addView(RadioButton(this).apply {
-                text = lbl
-                setTextColor(Color.WHITE)
-                id = 6000 + idx
-                isChecked = (floatingSizeDp == dp)
-                setOnClickListener {
-                    floatingSizeDp = dp
-                    savePreferences()
-                }
-            })
-        }
-        menuCard.addView(rgMenuSize)
-
-        menuCard.addView(TextView(this).apply {
-            text = "Transparansi Menu:"
-            textSize = 13f
-            setTextColor(Color.parseColor("#B0BEC5"))
-            setPadding(0, 10, 0, 2)
-        })
-        val rgMenuAlpha = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
-        listOf(Pair("Solid", 1.0f), Pair("85%", 0.85f), Pair("Samar 45%", 0.45f)).forEachIndexed { idx, (lbl, aVal) ->
-            rgMenuAlpha.addView(RadioButton(this).apply {
-                text = lbl
-                setTextColor(Color.WHITE)
-                id = 7000 + idx
-                isChecked = (floatingAlpha == aVal)
-                setOnClickListener {
-                    floatingAlpha = aVal
-                    savePreferences()
-                }
-            })
-        }
-        menuCard.addView(rgMenuAlpha)
-
-        val tvLegend = TextView(this).apply {
-            text = """
-                Panduan Fungsi Tombol Melayang:
-                • REC : Ketuk buka/tutup menu • Tahan & geser pindah posisi
-                • 📷/📹/✨ : Ganti mode Facecam (Mati / Frameless / Potong Latar)
-                • 🔄 : Balik kamera depan / belakang
-                • 🔲 : Ubah bingkai Facecam (Kotak Membulat / Lingkaran)
-                • ✏️ / 🎨 / 🧹 : Aktifkan kuas coretan, ganti warna, & hapus coretan
-                • ⏹ : Stop rekam & simpan video (atau lewat panel notifikasi)
-            """.trimIndent()
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#CFD8DC"))
-            setPadding(16, 14, 16, 14)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#252530"))
-                cornerRadius = 14f
-            }
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 12 }
-            layoutParams = lp
-        }
-        menuCard.addView(tvLegend)
-        layout.addView(menuCard)
-
-        // Tombol Mulai / Stop Rekam
-        btnToggleRecord = Button(this).apply {
-            text = if (RecordService.isRecording) "⏹ Hentikan Rekaman" else "⏺ Mulai Rekam Layar"
-            textSize = 16f
-            setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E53935"))
-                cornerRadius = 24f
-            }
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 12; bottomMargin = 24 }
-            layoutParams = lp
+                2.2f
+            ).apply { rightMargin = 10 }
             setOnClickListener {
                 if (RecordService.isRecording) {
                     stopRecordService()
@@ -430,18 +256,306 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        layout.addView(btnToggleRecord)
+        updateRecordButtonState(RecordService.isRecording)
 
-        // 5. Galeri Hasil Rekaman
-        val galleryHeader = TextView(this).apply {
-            text = "Hasil Rekaman (Movies/rec0rd!)"
-            textSize = 17f
-            setTextColor(Color.parseColor("#00E5FF"))
-            val lp = LinearLayout.LayoutParams(
+        val btnJumpGallery = Button(this).apply {
+            text = "📂 Galeri"
+            textSize = 13.5f
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(18, 24, 18, 24)
+            minHeight = 0
+            minimumHeight = 0
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#232530"))
+                cornerRadius = 22f
+                setStroke(2, Color.parseColor("#383C4D"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+            setOnClickListener {
+                scrollView.smoothScrollTo(0, galleryHeader.top)
+            }
+        }
+
+        primaryActionRow.addView(btnToggleRecord)
+        primaryActionRow.addView(btnJumpGallery)
+        layout.addView(primaryActionRow)
+
+        // --- BARIS TOMBOL INFO SEJAJAR (CHANGELOG & LISENSI OPEN SOURCE) ---
+        val infoButtonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 10 }
-            layoutParams = lp
+            ).apply { bottomMargin = 20 }
+        }
+
+        val btnChangelog = createUtilityPillButton("📜 Riwayat Versi") {
+            AppChangelog.showDialog(this)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply { rightMargin = 8 }
+        }
+
+        val btnLicenses = createUtilityPillButton("⚖️ Lisensi Open Source") {
+            openLicensesScreen()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply { leftMargin = 8 }
+        }
+
+        infoButtonsRow.addView(btnChangelog)
+        infoButtonsRow.addView(btnLicenses)
+        layout.addView(infoButtonsRow)
+
+        // --- 1. PENGATURAN RESOLUSI & FPS ---
+        val videoCard = createCardContainer()
+        videoCard.addView(createCardHeader("1. Resolusi & FPS Video"))
+
+        val rgRes = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        supportedResolutions.forEachIndexed { idx, resOption ->
+            rgRes.addView(
+                createStyledRadioButton(
+                    label = resOption.label,
+                    viewId = 4000 + idx,
+                    checked = (idx == selectedResolutionIndex)
+                ) {
+                    selectedResolutionIndex = idx
+                    savePreferences()
+                    rebuildFpsOptions()
+                }
+            )
+        }
+        videoCard.addView(rgRes)
+        videoCard.addView(createSectionDivider())
+
+        videoCard.addView(createSubLabel("Frame Rate (FPS)"))
+        rgFps = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        videoCard.addView(rgFps)
+
+        tvBitrateHint = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#80CBC4"))
+            setPadding(16, 12, 16, 12)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#142226"))
+                cornerRadius = 14f
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 10 }
+        }
+        videoCard.addView(tvBitrateHint)
+        rebuildFpsOptions()
+
+        layout.addView(videoCard)
+
+        // --- 2. PENGATURAN FACECAM ---
+        val camCard = createCardContainer()
+        camCard.addView(createCardHeader("2. Mode Facecam"))
+
+        val camHint = TextView(this).apply {
+            text = "Ketuk jendela kamera saat rekam untuk mengubah ukuran."
+            textSize = 12f
+            setTextColor(Color.parseColor("#90A4AE"))
+            setPadding(0, 0, 0, 8)
+        }
+        camCard.addView(camHint)
+
+        val rgCam = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        listOf(
+            Pair("❌ Matikan Facecam", FacecamMode.OFF),
+            Pair("📹 Kamera Asli Tanpa Bingkai (Frameless)", FacecamMode.FRAMELESS_CAMERA),
+            Pair("✨ Kamera Potong Latar (Auto Cutout)", FacecamMode.CUTOUT_CAMERA)
+        ).forEachIndexed { idx, (label, mode) ->
+            rgCam.addView(
+                createStyledRadioButton(
+                    label = label,
+                    viewId = 1000 + idx,
+                    checked = (mode == selectedFacecamMode)
+                ) {
+                    selectedFacecamMode = mode
+                    savePreferences()
+                }
+            )
+        }
+        camCard.addView(rgCam)
+        layout.addView(camCard)
+
+        // --- 3. PENGATURAN AUDIO & EFEK SUARA ---
+        val audioCard = createCardContainer()
+        audioCard.addView(createCardHeader("3. Sumber Audio & Efek Suara"))
+
+        val rgAudio = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        listOf(
+            Pair("🔊 Internal + Mikrofon (Studio Vocal)", AudioMode.INTERNAL_AND_MIC),
+            Pair("🎮 Audio Internal Saja", AudioMode.INTERNAL_ONLY),
+            Pair("🎙️ Mikrofon Saja (Studio Vocal)", AudioMode.MIC_ONLY),
+            Pair("🔇 Tanpa Suara (Mute)", AudioMode.MUTE)
+        ).forEachIndexed { idx, (label, mode) ->
+            rgAudio.addView(
+                createStyledRadioButton(
+                    label = label,
+                    viewId = 2000 + idx,
+                    checked = (mode == selectedAudioMode)
+                ) {
+                    selectedAudioMode = mode
+                    savePreferences()
+                }
+            )
+        }
+        audioCard.addView(rgAudio)
+        audioCard.addView(createSectionDivider())
+
+        audioCard.addView(createSubLabel("Efek Suara Mikrofon"))
+        val rgFx = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        listOf(
+            Pair("🎙️ Normal (Studio Jernih)", VoiceEffect.NORMAL),
+            Pair("🐱 Imut / Tinggi", VoiceEffect.CAT_HIGH),
+            Pair("🦍 Deep / Berat", VoiceEffect.DEEP_BASS),
+            Pair("🤖 Robot", VoiceEffect.ROBOT)
+        ).forEachIndexed { idx, (label, fx) ->
+            rgFx.addView(
+                createStyledRadioButton(
+                    label = label,
+                    viewId = 3000 + idx,
+                    checked = (fx == selectedVoiceEffect)
+                ) {
+                    selectedVoiceEffect = fx
+                    savePreferences()
+                }
+            )
+        }
+        audioCard.addView(rgFx)
+        layout.addView(audioCard)
+
+        // --- 4. PENGATURAN & PANDUAN FLOATING MENU ---
+        val menuCard = createCardContainer()
+        menuCard.addView(createCardHeader("4. Pengaturan Floating Menu"))
+
+        menuCard.addView(
+            createStyledCheckBox(
+                label = "Tampilkan Tombol Melayang Saat Rekam",
+                checked = floatingEnabled
+            ) { checked ->
+                floatingEnabled = checked
+                savePreferences()
+            }
+        )
+
+        menuCard.addView(
+            createStyledCheckBox(
+                label = "Tampilkan Nama Fungsi di Bawah Ikon",
+                checked = floatingShowLabels
+            ) { checked ->
+                floatingShowLabels = checked
+                savePreferences()
+            }
+        )
+
+        menuCard.addView(createSectionDivider())
+        menuCard.addView(createSubLabel("Ukuran Tombol Melayang"))
+
+        val rgMenuSize = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        listOf(Pair("Kecil", 34), Pair("Sedang", 40), Pair("Besar", 48)).forEachIndexed { idx, (lbl, dp) ->
+            rgMenuSize.addView(
+                createStyledRadioButton(
+                    label = lbl,
+                    viewId = 6000 + idx,
+                    checked = (floatingSizeDp == dp),
+                    equalWeight = true
+                ) {
+                    floatingSizeDp = dp
+                    savePreferences()
+                }
+            )
+        }
+        menuCard.addView(rgMenuSize)
+
+        menuCard.addView(createSubLabel("Transparansi Menu"))
+        val rgMenuAlpha = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        listOf(Pair("Solid", 1.0f), Pair("85%", 0.85f), Pair("Samar", 0.45f)).forEachIndexed { idx, (lbl, aVal) ->
+            rgMenuAlpha.addView(
+                createStyledRadioButton(
+                    label = lbl,
+                    viewId = 7000 + idx,
+                    checked = (floatingAlpha == aVal),
+                    equalWeight = true
+                ) {
+                    floatingAlpha = aVal
+                    savePreferences()
+                }
+            )
+        }
+        menuCard.addView(rgMenuAlpha)
+
+        val tvLegend = TextView(this).apply {
+            text = """
+                Panduan Ikon Floating Menu:
+                • REC : Ketuk buka/tutup menu • Tahan & geser posisi
+                • 📷/📹/✨ : Ubah mode Facecam (Mati / Frameless / Cutout)
+                • 🔄 : Balik kamera depan / belakang
+                • 🔲 : Ubah bingkai Facecam (Kotak / Lingkaran)
+                • ✏️ / 🎨 / 🧹 : Kuas coretan layar, ganti warna & hapus
+                • ⏹ : Stop rekam & simpan video (atau lewat notifikasi)
+            """.trimIndent()
+            textSize = 11.5f
+            setLineSpacing(4f, 1f)
+            setTextColor(Color.parseColor("#CFD8DC"))
+            setPadding(18, 16, 18, 16)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#23242E"))
+                cornerRadius = 16f
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 14 }
+        }
+        menuCard.addView(tvLegend)
+        layout.addView(menuCard)
+
+        // --- 5. GALERI HASIL REKAMAN ---
+        galleryHeader = TextView(this).apply {
+            text = "Hasil Rekaman (Movies/rec0rd!)"
+            textSize = 16.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00E5FF"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 8; bottomMargin = 12 }
         }
         layout.addView(galleryHeader)
 
@@ -455,8 +569,147 @@ class MainActivity : ComponentActivity() {
         layout.addView(galleryContainer)
 
         scrollView.addView(layout)
-        setContentView(scrollView)
+        rootContainer.addView(
+            scrollView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        licensesContainer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#121212"))
+        }
+        rootContainer.addView(
+            licensesContainer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        setContentView(rootContainer)
         loadRecordingsListAsync()
+    }
+
+    private fun openLicensesScreen() {
+        if (licensesContainer.childCount == 0) {
+            val composeView = ComposeView(this).apply {
+                setContent {
+                    MaterialTheme(colorScheme = darkColorScheme()) {
+                        OpenSourceLicensesScreen(
+                            onBack = { closeLicensesScreen() }
+                        )
+                    }
+                }
+            }
+            licensesContainer.addView(
+                composeView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        licensesContainer.visibility = View.VISIBLE
+        backCallback.isEnabled = true
+    }
+
+    private fun closeLicensesScreen() {
+        licensesContainer.visibility = View.GONE
+        backCallback.isEnabled = false
+    }
+
+    private fun updateRecordButtonState(recording: Boolean) {
+        btnToggleRecord.text = if (recording) "⏹ Hentikan Rekaman" else "⏺ Mulai Rekam Layar"
+        btnToggleRecord.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (recording) "#D32F2F" else "#E53935"))
+            cornerRadius = 22f
+            if (recording) {
+                setStroke(3, Color.parseColor("#FFCDD2"))
+            }
+        }
+    }
+
+    private fun createUtilityPillButton(label: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 12f
+            isAllCaps = false
+            setTextColor(Color.parseColor("#E0F7FA"))
+            setPadding(16, 16, 16, 16)
+            minHeight = 0
+            minimumHeight = 0
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1B1E29"))
+                cornerRadius = 18f
+                setStroke(2, Color.parseColor("#2E384D"))
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun createStyledRadioButton(
+        label: String,
+        viewId: Int,
+        checked: Boolean,
+        equalWeight: Boolean = false,
+        onSelect: () -> Unit
+    ): RadioButton {
+        return RadioButton(this).apply {
+            text = label
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            buttonTintList = accentTint
+            id = viewId
+            isChecked = checked
+            setPadding(8, 10, 8, 10)
+            if (equalWeight) {
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
+                )
+            }
+            setOnClickListener { onSelect() }
+        }
+    }
+
+    private fun createStyledCheckBox(
+        label: String,
+        checked: Boolean,
+        onToggle: (Boolean) -> Unit
+    ): CheckBox {
+        return CheckBox(this).apply {
+            text = label
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            buttonTintList = accentTint
+            isChecked = checked
+            setPadding(8, 10, 8, 10)
+            setOnCheckedChangeListener { _, isChecked -> onToggle(isChecked) }
+        }
+    }
+
+    private fun createSubLabel(text: String): TextView {
+        return TextView(this).apply {
+            this.text = text
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#B0BEC5"))
+            setPadding(0, 6, 0, 6)
+        }
+    }
+
+    private fun createSectionDivider(): View {
+        return View(this).apply {
+            setBackgroundColor(Color.parseColor("#2A2A35"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                2
+            ).apply { topMargin = 12; bottomMargin = 12 }
+        }
     }
 
     private fun rebuildFpsOptions() {
@@ -470,17 +723,18 @@ class MainActivity : ComponentActivity() {
         }
 
         fpsOptions.forEachIndexed { idx, fpsVal ->
-            rgFps.addView(RadioButton(this).apply {
-                text = "$fpsVal FPS"
-                setTextColor(Color.WHITE)
-                id = 8000 + idx
-                isChecked = (fpsVal == selectedFps)
-                setOnClickListener {
+            rgFps.addView(
+                createStyledRadioButton(
+                    label = "$fpsVal FPS",
+                    viewId = 8000 + idx,
+                    checked = (fpsVal == selectedFps),
+                    equalWeight = true
+                ) {
                     selectedFps = fpsVal
                     savePreferences()
                     updateBitrateHint()
                 }
-            })
+            )
         }
         updateBitrateHint()
     }
@@ -496,7 +750,7 @@ class MainActivity : ComponentActivity() {
         ) / 1_000_000.0
         tvBitrateHint.text = String.format(
             Locale.getDefault(),
-            "Target Output: %d×%d @ %d FPS • Bitrate Otomatis: %.1f Mbps",
+            "Target Output: %d×%d @ %d FPS • Bitrate: %.1f Mbps",
             currentRes.width,
             currentRes.height,
             selectedFps,
@@ -610,8 +864,14 @@ class MainActivity : ComponentActivity() {
         if (items.isEmpty()) {
             galleryContainer.addView(TextView(this).apply {
                 text = "Belum ada video rekaman di folder Movies/rec0rd!"
+                textSize = 13f
                 setTextColor(Color.GRAY)
-                setPadding(0, 12, 0, 12)
+                gravity = Gravity.CENTER
+                setPadding(24, 28, 24, 28)
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#1B1B22"))
+                    cornerRadius = 20f
+                }
             })
             return
         }
@@ -621,8 +881,9 @@ class MainActivity : ComponentActivity() {
                 orientation = LinearLayout.VERTICAL
                 setPadding(24, 20, 24, 18)
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#1E1E26"))
+                    setColor(Color.parseColor("#1B1B22"))
                     cornerRadius = 20f
+                    setStroke(2, Color.parseColor("#272732"))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -633,6 +894,7 @@ class MainActivity : ComponentActivity() {
             val tvName = TextView(this).apply {
                 text = "🎬 ${item.name}"
                 textSize = 14f
+                setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
             }
 
@@ -650,17 +912,20 @@ class MainActivity : ComponentActivity() {
 
             val actionRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             }
 
-            val btnEdit = createSmallActionButton("▶️ Putar / Edit", "#2E7D32") {
+            val btnEdit = createGalleryActionButton("▶️ Edit", "#2E7D32", marginEnd = 8) {
                 val editIntent = Intent(this, VideoEditorActivity::class.java).apply {
                     putExtra("VIDEO_URI", item.uri.toString())
                 }
                 startActivity(editIntent)
             }
 
-            val btnShare = createSmallActionButton("📤 Bagikan", "#1565C0") {
+            val btnShare = createGalleryActionButton("📤 Bagikan", "#1565C0", marginStart = 4, marginEnd = 4) {
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "video/mp4"
                     putExtra(Intent.EXTRA_STREAM, item.uri)
@@ -669,7 +934,7 @@ class MainActivity : ComponentActivity() {
                 startActivity(Intent.createChooser(shareIntent, "Bagikan Video"))
             }
 
-            val btnDelete = createSmallActionButton("🗑️ Hapus", "#C62828") {
+            val btnDelete = createGalleryActionButton("🗑️ Hapus", "#C62828", marginStart = 8) {
                 confirmAndDeleteVideo(item)
             }
 
@@ -684,13 +949,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun createSmallActionButton(label: String, hexColor: String, onClick: () -> Unit): Button {
+    private fun createGalleryActionButton(
+        label: String,
+        hexColor: String,
+        marginStart: Int = 0,
+        marginEnd: Int = 0,
+        onClick: () -> Unit
+    ): Button {
         return Button(this).apply {
             text = label
-            textSize = 11.5f
+            textSize = 12f
             isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            setPadding(20, 8, 20, 8)
+            setPadding(12, 14, 12, 14)
             minHeight = 0
             minimumHeight = 0
             background = GradientDrawable().apply {
@@ -698,9 +970,13 @@ class MainActivity : ComponentActivity() {
                 cornerRadius = 14f
             }
             layoutParams = LinearLayout.LayoutParams(
+                0,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = 10 }
+                1f
+            ).apply {
+                leftMargin = marginStart
+                rightMargin = marginEnd
+            }
             setOnClickListener { onClick() }
         }
     }
@@ -755,6 +1031,7 @@ class MainActivity : ComponentActivity() {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#1B1B22"))
                 cornerRadius = 22f
+                setStroke(2, Color.parseColor("#262631"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -767,6 +1044,7 @@ class MainActivity : ComponentActivity() {
         return TextView(this).apply {
             text = title
             textSize = 15f
+            setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#00E5FF"))
             setPadding(0, 0, 0, 10)
         }
@@ -819,14 +1097,14 @@ class MainActivity : ComponentActivity() {
             action = RecordService.ACTION_STOP
         }
         startService(serviceIntent)
-        btnToggleRecord.text = "⏺ Mulai Rekam Layar"
+        updateRecordButtonState(false)
         Toast.makeText(this, "Video disimpan ke Movies/rec0rd!", Toast.LENGTH_LONG).show()
         galleryContainer.postDelayed({ loadRecordingsListAsync() }, 800)
     }
 
     override fun onResume() {
         super.onResume()
-        btnToggleRecord.text = if (RecordService.isRecording) "⏹ Hentikan Rekaman" else "⏺ Mulai Rekam Layar"
+        updateRecordButtonState(RecordService.isRecording)
         loadRecordingsListAsync()
     }
 

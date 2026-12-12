@@ -1,4 +1,5 @@
 plugins {
+    id("com.mikepenz.aboutlibraries.plugin")
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
@@ -31,6 +32,9 @@ android {
 }
 
 dependencies {
+    // AboutLibraries Material 3 Open-Source License UI
+    implementation("com.mikepenz:aboutlibraries-core:15.3.0")
+    implementation("com.mikepenz:aboutlibraries-compose-m3:15.3.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")

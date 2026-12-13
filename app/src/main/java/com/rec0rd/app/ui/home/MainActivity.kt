@@ -85,7 +85,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var rgFps: RadioGroup
     private lateinit var tvBitrateHint: TextView
 
-    // 0 = Mode Rekam Layar, 1 = Mode Kamera Pixel/GCam
+    // 0 = Mode Rekam Layar, 1 = Mode Pixel Camera
     private var activeAppMode = 0
 
     // Pengaturan Rekam Layar
@@ -111,6 +111,10 @@ class MainActivity : ComponentActivity() {
     private var camFlashMode: Int = ImageCapture.FLASH_MODE_OFF
     private var camShowGrid: Boolean = true
     private var camPixelHdrEnabled: Boolean = true
+    private var camHdrBracketingEnabled: Boolean = true
+    private var camBurstDenoiseEnabled: Boolean = true
+    private var camRawCaptureEnabled: Boolean = false
+    private var camDisableIspSmoothingOnBurst: Boolean = true
     private var camShadowBoost: Float = 0.35f
     private var camShowHorizonLeveler: Boolean = true
     private var camVideoStabilization: Boolean = true
@@ -262,7 +266,7 @@ class MainActivity : ComponentActivity() {
 
         val maxRes = supportedResolutions.first()
         val subtitle = TextView(this).apply {
-            text = "Layar Maks: ${maxRes.width}×${maxRes.height} • Screen Record & Pixel Camera"
+            text = "Layar Maks: ${maxRes.width}×${maxRes.height} • Screen Record & Computational Camera"
             textSize = 12.5f
             setTextColor(Color.parseColor("#90A4AE"))
             gravity = Gravity.CENTER
@@ -633,7 +637,7 @@ class MainActivity : ComponentActivity() {
         layout.addView(screenRecordSection)
 
         // =========================================================================
-        // BAGIAN B: MODE 2 - PIXEL CAMERA / GCAM
+        // BAGIAN B: MODE 2 - PIXEL CAMERA / COMPUTATIONAL PHOTOGRAPHY
         // =========================================================================
         cameraModeSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -687,8 +691,8 @@ class MainActivity : ComponentActivity() {
         camModeCard.addView(createSubLabel("Mode Awal Saat Kamera Dibuka"))
         val rgCamSubMode = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         listOf(
-            Pair("✨ Kamera HDR+ (Dinamika Tinggi)", CameraSubMode.PHOTO),
-            Pair("🌙 Night Sight (Mode Malam Cahaya Rendah)", CameraSubMode.NIGHT_SIGHT),
+            Pair("✨ Kamera HDR+ (3-Frame Exposure Bracketing)", CameraSubMode.PHOTO),
+            Pair("🌙 Night Sight (4-Frame Burst Denoising)", CameraSubMode.NIGHT_SIGHT),
             Pair("👤 Portrait (Bokeh Latar Belakang)", CameraSubMode.PORTRAIT),
             Pair("🎥 Rekam Video Stabil (EIS / OIS)", CameraSubMode.VIDEO)
         ).forEachIndexed { idx, (lbl, mode) ->
@@ -733,16 +737,46 @@ class MainActivity : ComponentActivity() {
         camModeCard.addView(rgCamLens)
         cameraModeSection.addView(camModeCard)
 
-        // 2. ENGINE COMPUTATIONAL HDR+ & STABILISASI
+        // 2. COMPUTATIONAL PHOTOGRAPHY & RAW DNG
         val pixelEngineCard = createCardContainer()
-        pixelEngineCard.addView(createCardHeader("2. Engine Pixel HDR+ & Pro Controls"))
+        pixelEngineCard.addView(createCardHeader("2. Engine Multi-Frame HDR+, Burst & RAW"))
 
         pixelEngineCard.addView(
             createStyledCheckBox(
-                label = "Aktifkan Pixel HDR+ Tone & Clarity Engine",
-                checked = camPixelHdrEnabled
+                label = "Multi-Frame HDR Bracketing (Gabung EV-, EV 0, EV+)",
+                checked = camHdrBracketingEnabled
             ) { checked ->
-                camPixelHdrEnabled = checked
+                camHdrBracketingEnabled = checked
+                savePreferences()
+            }
+        )
+
+        pixelEngineCard.addView(
+            createStyledCheckBox(
+                label = "Night Sight Burst Denoising (Tumpuk 4 Frame Malam)",
+                checked = camBurstDenoiseEnabled
+            ) { checked ->
+                camBurstDenoiseEnabled = checked
+                savePreferences()
+            }
+        )
+
+        pixelEngineCard.addView(
+            createStyledCheckBox(
+                label = "Matikan ISP Oversmoothing saat Burst (Anti Cat Air)",
+                checked = camDisableIspSmoothingOnBurst
+            ) { checked ->
+                camDisableIspSmoothingOnBurst = checked
+                savePreferences()
+            }
+        )
+
+        pixelEngineCard.addView(
+            createStyledCheckBox(
+                label = "Simpan Foto RAW (.DNG) + JPEG (Jika Sensor Mendukung)",
+                checked = camRawCaptureEnabled
+            ) { checked ->
+                camRawCaptureEnabled = checked
                 savePreferences()
             }
         )
@@ -885,7 +919,7 @@ class MainActivity : ComponentActivity() {
         camExtraCard.addView(rgCamFlash)
 
         val camTip = TextView(this).apply {
-            text = "Ketuk layar saat memotret untuk memunculkan cincin fokus, kunci AF/AE, serta Dual Slider GCam (Kecerahan EV, Bayangan HDR+, dan Suhu Warna)."
+            text = "Tips: Saat memotret HDR+ 3-Frame atau Night Sight 4-Frame, tahan ponsel sekitar 0,5 detik hingga proses penyelarasan selesai."
             textSize = 11.5f
             setLineSpacing(4f, 1f)
             setTextColor(Color.parseColor("#CFD8DC"))
@@ -1076,6 +1110,10 @@ class MainActivity : ComponentActivity() {
             flashMode = camFlashMode,
             showGrid = camShowGrid,
             pixelHdrEnabled = camPixelHdrEnabled,
+            hdrBracketingEnabled = camHdrBracketingEnabled,
+            burstDenoiseEnabled = camBurstDenoiseEnabled,
+            rawCaptureEnabled = camRawCaptureEnabled,
+            disableIspSmoothingOnBurst = camDisableIspSmoothingOnBurst,
             shadowBoost = camShadowBoost,
             showHorizonLeveler = camShowHorizonLeveler,
             videoStabilization = camVideoStabilization,
@@ -1095,6 +1133,10 @@ class MainActivity : ComponentActivity() {
                             camFlashMode = updated.flashMode
                             camShowGrid = updated.showGrid
                             camPixelHdrEnabled = updated.pixelHdrEnabled
+                            camHdrBracketingEnabled = updated.hdrBracketingEnabled
+                            camBurstDenoiseEnabled = updated.burstDenoiseEnabled
+                            camRawCaptureEnabled = updated.rawCaptureEnabled
+                            camDisableIspSmoothingOnBurst = updated.disableIspSmoothingOnBurst
                             camShadowBoost = updated.shadowBoost
                             camShowHorizonLeveler = updated.showHorizonLeveler
                             camVideoStabilization = updated.videoStabilization
@@ -1326,6 +1368,10 @@ class MainActivity : ComponentActivity() {
         camFlashMode = prefs.getInt("cam_flash_mode", ImageCapture.FLASH_MODE_OFF)
         camShowGrid = prefs.getBoolean("cam_show_grid", true)
         camPixelHdrEnabled = prefs.getBoolean("cam_pixel_hdr", true)
+        camHdrBracketingEnabled = prefs.getBoolean("cam_hdr_bracketing", true)
+        camBurstDenoiseEnabled = prefs.getBoolean("cam_burst_denoise", true)
+        camRawCaptureEnabled = prefs.getBoolean("cam_raw_capture", false)
+        camDisableIspSmoothingOnBurst = prefs.getBoolean("cam_disable_isp_smooth", true)
         camShadowBoost = prefs.getFloat("cam_shadow_boost", 0.35f)
         camShowHorizonLeveler = prefs.getBoolean("cam_horizon_leveler", true)
         camVideoStabilization = prefs.getBoolean("cam_video_stab", true)
@@ -1354,6 +1400,10 @@ class MainActivity : ComponentActivity() {
             .putInt("cam_flash_mode", camFlashMode)
             .putBoolean("cam_show_grid", camShowGrid)
             .putBoolean("cam_pixel_hdr", camPixelHdrEnabled)
+            .putBoolean("cam_hdr_bracketing", camHdrBracketingEnabled)
+            .putBoolean("cam_burst_denoise", camBurstDenoiseEnabled)
+            .putBoolean("cam_raw_capture", camRawCaptureEnabled)
+            .putBoolean("cam_disable_isp_smooth", camDisableIspSmoothingOnBurst)
             .putFloat("cam_shadow_boost", camShadowBoost)
             .putBoolean("cam_horizon_leveler", camShowHorizonLeveler)
             .putBoolean("cam_video_stab", camVideoStabilization)
@@ -1510,6 +1560,7 @@ class MainActivity : ComponentActivity() {
         }
 
         for (item in items) {
+            val isDng = item.name.endsWith(".dng", ignoreCase = true)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(24, 20, 24, 18)
@@ -1524,7 +1575,11 @@ class MainActivity : ComponentActivity() {
                 ).apply { bottomMargin = 14 }
             }
 
-            val iconPrefix = if (item.isVideo) "🎬" else "🖼️"
+            val iconPrefix = when {
+                item.isVideo -> "🎬"
+                isDng -> "🎞️"
+                else -> "🖼️"
+            }
             val tvName = TextView(this).apply {
                 text = "$iconPrefix ${item.name}"
                 textSize = 14f
@@ -1534,12 +1589,14 @@ class MainActivity : ComponentActivity() {
 
             val sizeMb = String.format(Locale.getDefault(), "%.1f MB", item.sizeBytes / (1024.0 * 1024.0))
             val resStr = if (item.width > 0 && item.height > 0) "${item.width}×${item.height}" else "Resolusi -"
-            val metaText = if (item.isVideo) {
-                val totalSec = item.durationMs / 1000
-                val durStr = String.format(Locale.getDefault(), "%02d:%02d", totalSec / 60, totalSec % 60)
-                "$resStr • Durasi $durStr • $sizeMb"
-            } else {
-                "Foto Pixel HDR+ • $resStr • $sizeMb"
+            val metaText = when {
+                item.isVideo -> {
+                    val totalSec = item.durationMs / 1000
+                    val durStr = String.format(Locale.getDefault(), "%02d:%02d", totalSec / 60, totalSec % 60)
+                    "$resStr • Durasi $durStr • $sizeMb"
+                }
+                isDng -> "RAW Sensor DNG • $resStr • $sizeMb"
+                else -> "Foto Pixel HDR+ • $resStr • $sizeMb"
             }
 
             val tvMeta = TextView(this).apply {
@@ -1566,7 +1623,7 @@ class MainActivity : ComponentActivity() {
                     startActivity(editIntent)
                 } else {
                     val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(item.uri, "image/jpeg")
+                        setDataAndType(item.uri, if (isDng) "image/x-adobe-dng" else "image/jpeg")
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                     startActivity(Intent.createChooser(viewIntent, "Buka Foto"))
@@ -1575,7 +1632,11 @@ class MainActivity : ComponentActivity() {
 
             val btnShare = createGalleryActionButton("📤 Bagikan", "#1565C0", marginStart = 4, marginEnd = 4) {
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = if (item.isVideo) "video/mp4" else "image/jpeg"
+                    type = when {
+                        item.isVideo -> "video/mp4"
+                        isDng -> "image/x-adobe-dng"
+                        else -> "image/jpeg"
+                    }
                     putExtra(Intent.EXTRA_STREAM, item.uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }

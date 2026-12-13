@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -24,6 +25,7 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
@@ -37,7 +39,6 @@ import androidx.camera.video.Recording
 import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -70,8 +71,6 @@ import androidx.compose.material.icons.filled.Contrast
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
-import androidx.compose.material.icons.filled.GridOff
-import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.NightsStay
@@ -118,11 +117,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.roundToInt
@@ -157,6 +160,10 @@ data class CameraInitialSettings(
     val flashMode: Int = ImageCapture.FLASH_MODE_OFF,
     val showGrid: Boolean = true,
     val pixelHdrEnabled: Boolean = true,
+    val hdrBracketingEnabled: Boolean = true,
+    val burstDenoiseEnabled: Boolean = true,
+    val rawCaptureEnabled: Boolean = false,
+    val disableIspSmoothingOnBurst: Boolean = true,
     val shadowBoost: Float = 0.35f,
     val showHorizonLeveler: Boolean = true,
     val videoStabilization: Boolean = true,
@@ -186,14 +193,19 @@ fun CameraCaptureScreen(
     var selectedQuality by remember { mutableStateOf(initialSettings.videoQuality) }
     var useRatio16x9 by remember { mutableStateOf(initialSettings.useRatio16x9) }
 
-    // Fitur Pixel / GCam
+    // Fitur Fotografi Komputasional Pixel / GCam
     var pixelHdrEnabled by remember { mutableStateOf(initialSettings.pixelHdrEnabled) }
+    var hdrBracketingEnabled by remember { mutableStateOf(initialSettings.hdrBracketingEnabled) }
+    var burstDenoiseEnabled by remember { mutableStateOf(initialSettings.burstDenoiseEnabled) }
+    var rawCaptureEnabled by remember { mutableStateOf(initialSettings.rawCaptureEnabled) }
+    var isRawSupported by remember { mutableStateOf(false) }
+    var disableIspSmoothingOnBurst by remember { mutableStateOf(initialSettings.disableIspSmoothingOnBurst) }
     var shadowBoost by remember { mutableFloatStateOf(initialSettings.shadowBoost) }
     var showHorizonLeveler by remember { mutableStateOf(initialSettings.showHorizonLeveler) }
     var videoStabilization by remember { mutableStateOf(initialSettings.videoStabilization) }
     var whiteBalance by remember { mutableStateOf(initialSettings.whiteBalance) }
-    var activeExtensionBadge by remember { mutableStateOf("HDR+ Engine") }
-    var isProcessingPhoto by remember { mutableStateOf(false) }
+    var activeExtensionBadge by remember { mutableStateOf("HDR+ 3-Frame") }
+    var processingStatusText by remember { mutableStateOf<String?>(null) }
     var showGcamSliders by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
 
@@ -231,6 +243,10 @@ fun CameraCaptureScreen(
                 flashMode = flashMode,
                 showGrid = showGrid,
                 pixelHdrEnabled = pixelHdrEnabled,
+                hdrBracketingEnabled = hdrBracketingEnabled,
+                burstDenoiseEnabled = burstDenoiseEnabled,
+                rawCaptureEnabled = rawCaptureEnabled,
+                disableIspSmoothingOnBurst = disableIspSmoothingOnBurst,
                 shadowBoost = shadowBoost,
                 showHorizonLeveler = showHorizonLeveler,
                 videoStabilization = videoStabilization,
@@ -251,7 +267,6 @@ fun CameraCaptureScreen(
                     val ax = event.values[0]
                     val ay = event.values[1]
                     val rawAngle = Math.toDegrees(atan2(ax.toDouble(), ay.toDouble())).toFloat()
-                    // Normalisasi agar 0 derajat saat posisi tegak (portrait) atau mendatar (landscape)
                     val normalized = when {
                         abs(rawAngle) <= 45f -> rawAngle
                         rawAngle > 45f && rawAngle <= 135f -> rawAngle - 90f
@@ -272,7 +287,6 @@ fun CameraCaptureScreen(
         }
     }
 
-    // Sembunyikan cincin fokus otomatis setelah 4 detik jika tidak dikunci
     LaunchedEffect(focusTapOffset, isAeAfLocked) {
         if (focusTapOffset != null && !isAeAfLocked) {
             delay(4000L)
@@ -296,14 +310,18 @@ fun CameraCaptureScreen(
         }
     }
 
-    // Bind CameraX + Extensions (HDR / Night Sight / Portrait) + Camera2 Interop
+    // Bind CameraX + Extensions + Camera2 Interop + RAW Capability Check
     LaunchedEffect(
         lensFacing,
         subMode,
         selectedQuality,
         useRatio16x9,
         whiteBalance,
-        videoStabilization
+        videoStabilization,
+        rawCaptureEnabled,
+        hdrBracketingEnabled,
+        burstDenoiseEnabled,
+        disableIspSmoothingOnBurst
     ) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener({
@@ -319,11 +337,27 @@ fun CameraCaptureScreen(
                     .requireLensFacing(lensFacing)
                     .build()
 
-                val desiredExtMode = when (subMode) {
-                    CameraSubMode.NIGHT_SIGHT -> ExtensionMode.NIGHT
-                    CameraSubMode.PORTRAIT -> ExtensionMode.BOKEH
-                    CameraSubMode.PHOTO -> ExtensionMode.HDR
-                    CameraSubMode.VIDEO -> ExtensionMode.NONE
+                // Cek apakah sensor mendukung RAW (DNG)
+                val baseCameraInfo = runCatching {
+                    cameraProvider.getCameraInfo(baseSelector)
+                }.getOrNull()
+                val rawSupportedNow = baseCameraInfo?.let { info ->
+                    runCatching {
+                        ImageCapture.getImageCaptureCapabilities(info)
+                            .supportedOutputFormats
+                            .contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+                    }.getOrDefault(false)
+                } ?: false
+                isRawSupported = rawSupportedNow
+                val useRawNow = rawSupportedNow && rawCaptureEnabled && subMode == CameraSubMode.PHOTO
+
+                // Gunakan hardware extension hanya untuk mode Portrait atau jika multi-frame custom dimatikan
+                val desiredExtMode = when {
+                    useRawNow -> ExtensionMode.NONE
+                    subMode == CameraSubMode.PORTRAIT -> ExtensionMode.BOKEH
+                    subMode == CameraSubMode.NIGHT_SIGHT && !burstDenoiseEnabled -> ExtensionMode.NIGHT
+                    subMode == CameraSubMode.PHOTO && !hdrBracketingEnabled -> ExtensionMode.HDR
+                    else -> ExtensionMode.NONE
                 }
 
                 val hasHardwareExt = desiredExtMode != ExtensionMode.NONE &&
@@ -335,11 +369,14 @@ fun CameraCaptureScreen(
                     baseSelector
                 }
 
-                activeExtensionBadge = when (subMode) {
-                    CameraSubMode.NIGHT_SIGHT -> if (hasHardwareExt) "Night Sight HW" else "Night Sight+"
-                    CameraSubMode.PORTRAIT -> if (hasHardwareExt) "Portrait Bokeh" else "Portrait Tone"
-                    CameraSubMode.PHOTO -> if (hasHardwareExt) "HDR+ Hardware" else "HDR+ Pixel"
-                    CameraSubMode.VIDEO -> if (videoStabilization) "EIS/OIS Stabil" else "Video Standar"
+                activeExtensionBadge = when {
+                    useRawNow -> "RAW+JPG 12-Bit"
+                    subMode == CameraSubMode.NIGHT_SIGHT && burstDenoiseEnabled -> "Night 4-Burst"
+                    subMode == CameraSubMode.NIGHT_SIGHT -> if (hasHardwareExt) "Night Sight HW" else "Night Sight"
+                    subMode == CameraSubMode.PORTRAIT -> if (hasHardwareExt) "Portrait Bokeh" else "Portrait Tone"
+                    subMode == CameraSubMode.PHOTO && hdrBracketingEnabled -> "HDR+ 3-Bracket"
+                    subMode == CameraSubMode.PHOTO -> if (hasHardwareExt) "HDR+ Hardware" else "HDR+ Tone"
+                    else -> if (videoStabilization) "EIS/OIS Stabil" else "Video Standar"
                 }
 
                 @Suppress("DEPRECATION")
@@ -349,14 +386,6 @@ fun CameraCaptureScreen(
                 if (!hasHardwareExt) {
                     Camera2Interop.Extender(previewBuilder).apply {
                         setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, whiteBalance.awbMode)
-                        setCaptureRequestOption(
-                            CaptureRequest.NOISE_REDUCTION_MODE,
-                            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                        )
-                        setCaptureRequestOption(
-                            CaptureRequest.EDGE_MODE,
-                            CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                        )
                     }
                 }
 
@@ -367,26 +396,51 @@ fun CameraCaptureScreen(
                 try {
                     cameraProvider.unbindAll()
                     val boundCamera = if (subMode != CameraSubMode.VIDEO) {
+                        val isMultiFrameBurstActive = !useRawNow && (
+                            (subMode == CameraSubMode.PHOTO && hdrBracketingEnabled) ||
+                            (subMode == CameraSubMode.NIGHT_SIGHT && burstDenoiseEnabled)
+                        )
+
                         @Suppress("DEPRECATION")
                         val imgCapBuilder = ImageCapture.Builder()
-                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                            .setCaptureMode(
+                                if (isMultiFrameBurstActive) {
+                                    ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+                                } else {
+                                    ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+                                }
+                            )
                             .setFlashMode(flashMode)
 
-                        if (!hasHardwareExt) {
+                        if (useRawNow) {
+                            imgCapBuilder.setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+                        } else if (!hasHardwareExt) {
                             imgCapBuilder.setTargetAspectRatio(aspectRatio)
                             Camera2Interop.Extender(imgCapBuilder).apply {
                                 setCaptureRequestOption(
                                     CaptureRequest.CONTROL_AWB_MODE,
                                     whiteBalance.awbMode
                                 )
-                                setCaptureRequestOption(
-                                    CaptureRequest.NOISE_REDUCTION_MODE,
-                                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                                )
-                                setCaptureRequestOption(
-                                    CaptureRequest.EDGE_MODE,
-                                    CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                                )
+                                // Matikan oversmoothing & sharpening agresif bawaan ISP saat burst multi-frame
+                                if (isMultiFrameBurstActive && disableIspSmoothingOnBurst) {
+                                    setCaptureRequestOption(
+                                        CaptureRequest.NOISE_REDUCTION_MODE,
+                                        CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                                    )
+                                    setCaptureRequestOption(
+                                        CaptureRequest.EDGE_MODE,
+                                        CaptureRequest.EDGE_MODE_OFF
+                                    )
+                                } else {
+                                    setCaptureRequestOption(
+                                        CaptureRequest.NOISE_REDUCTION_MODE,
+                                        CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                                    )
+                                    setCaptureRequestOption(
+                                        CaptureRequest.EDGE_MODE,
+                                        CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                                    )
+                                }
                             }
                         }
 
@@ -402,8 +456,6 @@ fun CameraCaptureScreen(
                                 imgCap
                             )
                         } catch (_: Exception) {
-                            // Fallback ke baseSelector jika OEM menolak kombinasi extension tertentu
-                            activeExtensionBadge = "${subMode.title} (Pixel)"
                             cameraProvider.bindToLifecycle(
                                 lifecycleOwner,
                                 baseSelector,
@@ -493,15 +545,228 @@ fun CameraCaptureScreen(
         showGcamSliders = true
     }
 
+    /**
+     * Mengambil 1 frame in-memory sebagai Bitmap (untuk Multi-Frame Bracketing / Burst Denoise).
+     */
+    suspend fun captureInMemoryFrame(capture: ImageCapture): Bitmap? =
+        suspendCancellableCoroutine { cont ->
+            capture.takePicture(
+                ContextCompat.getMainExecutor(context),
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        val bmp = try {
+                            PixelImageProcessor.imageProxyToAlignedBitmap(image, maxLongEdge = 2560)
+                        } finally {
+                            image.close()
+                        }
+                        if (cont.isActive) cont.resume(bmp)
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            )
+        }
+
+    /**
+     * Menyimpan Bitmap hasil penggabungan komputasional ke MediaStore Pictures/rec0rd!.
+     */
+    suspend fun saveBitmapToGallery(bitmap: Bitmap, tagPrefix: String): Uri? =
+        withContext(Dispatchers.IO) {
+            val fileName = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+                .format(System.currentTimeMillis()) + "_$tagPrefix.jpg"
+
+            val contentValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/rec0rd!")
+                }
+            }
+
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
+                ?: return@withContext null
+
+            resolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+            }
+            uri
+        }
+
     fun executeTakePhoto() {
         val capture = imageCapture ?: return
+        val cam = cameraInstance
         capture.flashMode = flashMode
 
-        val prefix = when (subMode) {
-            CameraSubMode.NIGHT_SIGHT -> "NIGHT"
-            CameraSubMode.PORTRAIT -> "PORTRAIT"
-            else -> "PXL"
+        val useRawNow = isRawSupported && rawCaptureEnabled && subMode == CameraSubMode.PHOTO
+
+        // JALUR A: SIMPAN RAW (.DNG) + JPEG BERSAMAAN (CameraX 1.6.2 Native RAW)
+        if (useRawNow) {
+            processingStatusText = "Menyimpan RAW (.DNG) + JPEG..."
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
+
+            val rawValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "${stamp}_RAW.dng")
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/rec0rd!")
+                }
+            }
+            val jpegValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "${stamp}_PXL.jpg")
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/rec0rd!")
+                }
+            }
+
+            val rawOptions = ImageCapture.OutputFileOptions.Builder(
+                context.contentResolver,
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                rawValues
+            ).build()
+            val jpegOptions = ImageCapture.OutputFileOptions.Builder(
+                context.contentResolver,
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                jpegValues
+            ).build()
+
+            var savedCount = 0
+            capture.takePicture(
+                rawOptions,
+                jpegOptions,
+                ContextCompat.getMainExecutor(context),
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                        savedCount += 1
+                        val uri = outputFileResults.savedUri
+                        if (uri != null) {
+                            onMediaSaved(uri, false)
+                        }
+                        if (savedCount >= 2) {
+                            processingStatusText = null
+                            Toast.makeText(
+                                context,
+                                "RAW (.DNG) + JPEG tersimpan di Pictures/rec0rd!",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        processingStatusText = null
+                        Toast.makeText(context, "Gagal simpan RAW: ${exception.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            )
+            return
         }
+
+        // JALUR B: MULTI-FRAME HDR EXPOSURE BRACKETING (EV-, EV 0, EV+)
+        val canBracket = subMode == CameraSubMode.PHOTO &&
+            hdrBracketingEnabled &&
+            cam != null &&
+            maxExposure > minExposure
+
+        if (canBracket && cam != null) {
+            coroutineScope.launch {
+                val baseEv = exposureIndex
+                val lowEv = (baseEv - max(2, (maxExposure - minExposure) / 3)).coerceAtLeast(minExposure)
+                val highEv = (baseEv + max(2, (maxExposure - minExposure) / 3)).coerceAtMost(maxExposure)
+                val evSteps = listOf(lowEv, baseEv, highEv)
+                val capturedFrames = mutableListOf<Bitmap>()
+
+                try {
+                    for ((idx, evTarget) in evSteps.withIndex()) {
+                        processingStatusText = "HDR+ Bracketing (${idx + 1}/3)..."
+                        cam.cameraControl.setExposureCompensationIndex(evTarget)
+                        // Beri waktu singkat sensor menyesuaikan eksposur
+                        delay(110L)
+                        val frame = captureInMemoryFrame(capture)
+                        if (frame != null) {
+                            capturedFrames.add(frame)
+                        }
+                    }
+                } finally {
+                    // Kembalikan EV ke posisi awal pengguna
+                    cam.cameraControl.setExposureCompensationIndex(baseEv)
+                }
+
+                if (capturedFrames.isNotEmpty()) {
+                    processingStatusText = "Menggabungkan Exposure Fusion..."
+                    val merged = PixelImageProcessor.mergeExposureBracketedFrames(
+                        frames = capturedFrames,
+                        shadowBoost = shadowBoost
+                    )
+                    capturedFrames.forEach { if (it !== merged && !it.isRecycled) it.recycle() }
+
+                    val savedUri = saveBitmapToGallery(merged, "HDRPLUS")
+                    if (!merged.isRecycled) merged.recycle()
+                    processingStatusText = null
+
+                    if (savedUri != null) {
+                        Toast.makeText(
+                            context,
+                            "HDR+ 3-Frame tersimpan di Pictures/rec0rd!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        onMediaSaved(savedUri, false)
+                    }
+                } else {
+                    processingStatusText = null
+                    Toast.makeText(context, "Gagal mengambil rangkaian HDR+", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+
+        // JALUR C: MULTI-FRAME BURST DENOISING (4 FRAME NIGHT SIGHT)
+        if (subMode == CameraSubMode.NIGHT_SIGHT && burstDenoiseEnabled) {
+            coroutineScope.launch {
+                val burstCount = 4
+                val capturedFrames = mutableListOf<Bitmap>()
+
+                for (i in 1..burstCount) {
+                    processingStatusText = "Night Sight Burst ($i/$burstCount)..."
+                    val frame = captureInMemoryFrame(capture)
+                    if (frame != null) {
+                        capturedFrames.add(frame)
+                    }
+                }
+
+                if (capturedFrames.isNotEmpty()) {
+                    processingStatusText = "Menumpuk & Menghilangkan Noise..."
+                    val denoised = PixelImageProcessor.mergeBurstDenoiseFrames(
+                        frames = capturedFrames,
+                        shadowBoost = max(shadowBoost, 0.55f),
+                        isNightSight = true
+                    )
+                    capturedFrames.forEach { if (it !== denoised && !it.isRecycled) it.recycle() }
+
+                    val savedUri = saveBitmapToGallery(denoised, "NIGHT")
+                    if (!denoised.isRecycled) denoised.recycle()
+                    processingStatusText = null
+
+                    if (savedUri != null) {
+                        Toast.makeText(
+                            context,
+                            "Night Sight 4-Frame tersimpan di Pictures/rec0rd!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        onMediaSaved(savedUri, false)
+                    }
+                } else {
+                    processingStatusText = null
+                    Toast.makeText(context, "Gagal mengambil burst Night Sight", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+
+        // JALUR D: SINGLE CAPTURE (PORTRAIT BOKEH / STANDARD)
+        val prefix = if (subMode == CameraSubMode.PORTRAIT) "PORTRAIT" else "PXL"
         val fileName = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
             .format(System.currentTimeMillis()) + "_$prefix.jpg"
 
@@ -525,8 +790,8 @@ fun CameraCaptureScreen(
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                     val uri = outputFileResults.savedUri ?: return
-                    if (pixelHdrEnabled || subMode == CameraSubMode.NIGHT_SIGHT) {
-                        isProcessingPhoto = true
+                    if (pixelHdrEnabled) {
+                        processingStatusText = "Memproses Pixel Tone..."
                         coroutineScope.launch {
                             PixelImageProcessor.enhancePhotoInPlace(
                                 context = context,
@@ -534,10 +799,10 @@ fun CameraCaptureScreen(
                                 shadowBoost = shadowBoost,
                                 isNightSight = (subMode == CameraSubMode.NIGHT_SIGHT)
                             )
-                            isProcessingPhoto = false
+                            processingStatusText = null
                             Toast.makeText(
                                 context,
-                                "Foto HDR+ tersimpan di Pictures/rec0rd!",
+                                "Foto tersimpan di Pictures/rec0rd!",
                                 Toast.LENGTH_SHORT
                             ).show()
                             onMediaSaved(uri, false)
@@ -553,7 +818,7 @@ fun CameraCaptureScreen(
                 }
 
                 override fun onError(exception: ImageCaptureException) {
-                    isProcessingPhoto = false
+                    processingStatusText = null
                     Toast.makeText(context, "Gagal memotret: ${exception.message}", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -616,6 +881,8 @@ fun CameraCaptureScreen(
         }
     }
 
+    val isBusy = processingStatusText != null
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -631,7 +898,7 @@ fun CameraCaptureScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(
-                    enabled = !isRecordingVideo,
+                    enabled = !isRecordingVideo && !isBusy,
                     onClick = onClose
                 ) {
                     Icon(
@@ -642,6 +909,7 @@ fun CameraCaptureScreen(
                 }
 
                 IconButton(
+                    enabled = !isBusy,
                     onClick = {
                         if (subMode != CameraSubMode.VIDEO) {
                             flashMode = when (flashMode) {
@@ -667,7 +935,7 @@ fun CameraCaptureScreen(
                 }
             }
 
-            // Badge Status Engine Aktif (HDR+ / Night Sight / Portrait / EIS) atau Timer REC
+            // Badge Status Engine Aktif atau Timer REC
             if (subMode == CameraSubMode.VIDEO && isRecordingVideo) {
                 val mins = recordingSeconds / 60
                 val secs = recordingSeconds % 60
@@ -684,30 +952,55 @@ fun CameraCaptureScreen(
                     )
                 }
             } else {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = Color(0xFF00E5FF).copy(alpha = 0.16f),
-                    modifier = Modifier.clickable {
-                        showGcamSliders = !showGcamSliders
-                    }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xFF00E5FF).copy(alpha = 0.16f),
+                        modifier = Modifier.clickable {
+                            showGcamSliders = !showGcamSliders
+                        }
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.AutoAwesome,
-                            contentDescription = null,
-                            tint = Color(0xFF00E5FF),
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = activeExtensionBadge,
-                            color = Color(0xFF00E5FF),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = Color(0xFF00E5FF),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = activeExtensionBadge,
+                                color = Color(0xFF00E5FF),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    // Tombol Cepat RAW+JPG (muncul jika sensor mendukung RAW_SENSOR)
+                    if (isRawSupported && subMode == CameraSubMode.PHOTO) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (rawCaptureEnabled) Color(0xFFFFD54F) else Color.White.copy(alpha = 0.14f),
+                            modifier = Modifier.clickable(enabled = !isBusy) {
+                                rawCaptureEnabled = !rawCaptureEnabled
+                                notifySettingsUpdated()
+                            }
+                        ) {
+                            Text(
+                                text = "RAW",
+                                color = if (rawCaptureEnabled) Color.Black else Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -717,7 +1010,7 @@ fun CameraCaptureScreen(
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = Color.White.copy(alpha = 0.14f),
-                        modifier = Modifier.clickable {
+                        modifier = Modifier.clickable(enabled = !isBusy) {
                             timerSeconds = when (timerSeconds) {
                                 0 -> 3
                                 3 -> 5
@@ -759,7 +1052,7 @@ fun CameraCaptureScreen(
                 }
 
                 IconButton(
-                    enabled = !isRecordingVideo,
+                    enabled = !isRecordingVideo && !isBusy,
                     onClick = { showSettingsSheet = true }
                 ) {
                     Icon(
@@ -814,7 +1107,7 @@ fun CameraCaptureScreen(
                     }
                 }
 
-                // GCam Horizon Leveler (Garis Waterpass Kemiringan di Tengah Layar)
+                // GCam Horizon Leveler (Waterpass Kemiringan)
                 if (showHorizonLeveler) {
                     val isLevel = abs(rollDegrees) <= 1.5f
                     val levelColor = if (isLevel) Color(0xFF00E5FF) else Color.White.copy(alpha = 0.65f)
@@ -824,7 +1117,6 @@ fun CameraCaptureScreen(
                         val barHalf = 44.dp.toPx()
                         val tickOuter = 58.dp.toPx()
 
-                        // Garis patokan diam kiri & kanan
                         drawLine(
                             color = Color.White.copy(alpha = 0.45f),
                             start = Offset(cx - tickOuter, cy),
@@ -840,7 +1132,6 @@ fun CameraCaptureScreen(
                             cap = StrokeCap.Round
                         )
 
-                        // Garis kemiringan dinamis mengikuti sensor ponsel
                         rotate(degrees = -rollDegrees, pivot = Offset(cx, cy)) {
                             drawLine(
                                 color = levelColor,
@@ -914,7 +1205,7 @@ fun CameraCaptureScreen(
                     }
                 }
 
-                // GCam Dual Sliders (Kecerahan EV & Bayangan HDR+) + White Balance Quick Bar
+                // GCam Dual Sliders (EV Brightness & HDR Shadow) + White Balance
                 androidx.compose.animation.AnimatedVisibility(
                     visible = showGcamSliders,
                     enter = fadeIn(),
@@ -1004,7 +1295,6 @@ fun CameraCaptureScreen(
                                 }
                             }
 
-                            // Preset Suhu Warna / White Balance
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
@@ -1014,7 +1304,7 @@ fun CameraCaptureScreen(
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
                                         color = if (selected) Color(0xFF00E5FF) else Color.White.copy(alpha = 0.12f),
-                                        modifier = Modifier.clickable(enabled = !isRecordingVideo) {
+                                        modifier = Modifier.clickable(enabled = !isRecordingVideo && !isBusy) {
                                             whiteBalance = wb
                                             notifySettingsUpdated()
                                         }
@@ -1033,7 +1323,7 @@ fun CameraCaptureScreen(
                     }
                 }
 
-                // Quick Zoom Pills ala Pixel Camera (0.6x / 1x / 2x / 4x)
+                // Quick Zoom Pills
                 if (maxZoom > minZoom) {
                     val zoomSteps = buildList {
                         if (minZoom < 0.9f) add(minZoom)
@@ -1084,7 +1374,6 @@ fun CameraCaptureScreen(
                 }
             }
 
-            // Countdown Timer
             if (countdownRemaining > 0) {
                 Text(
                     text = "$countdownRemaining",
@@ -1094,11 +1383,11 @@ fun CameraCaptureScreen(
                 )
             }
 
-            // Indikator HDR+ Processing
-            if (isProcessingPhoto) {
+            // Indikator Progres Multi-Frame Bracketing / Burst Denoise / RAW
+            processingStatusText?.let { statusMsg ->
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = Color.Black.copy(alpha = 0.8f)
+                    color = Color.Black.copy(alpha = 0.85f)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -1111,7 +1400,7 @@ fun CameraCaptureScreen(
                             strokeWidth = 2.5.dp
                         )
                         Text(
-                            text = "Memproses Pixel HDR+...",
+                            text = statusMsg,
                             color = Color.White,
                             style = MaterialTheme.typography.labelMedium
                         )
@@ -1128,7 +1417,6 @@ fun CameraCaptureScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Carousel Mode Khas Pixel: Night Sight | Portrait | Kamera HDR+ | Video
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1139,7 +1427,7 @@ fun CameraCaptureScreen(
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = if (selected) Color(0xFF00E5FF).copy(alpha = 0.2f) else Color.Transparent,
-                        modifier = Modifier.clickable(enabled = !isRecordingVideo && !isProcessingPhoto) {
+                        modifier = Modifier.clickable(enabled = !isRecordingVideo && !isBusy) {
                             subMode = mode
                             notifySettingsUpdated()
                         }
@@ -1180,7 +1468,7 @@ fun CameraCaptureScreen(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = Color.White.copy(alpha = 0.15f),
-                    modifier = Modifier.clickable(enabled = !isRecordingVideo) {
+                    modifier = Modifier.clickable(enabled = !isRecordingVideo && !isBusy) {
                         showSettingsSheet = true
                     }
                 ) {
@@ -1212,7 +1500,7 @@ fun CameraCaptureScreen(
                                 else -> Color.White
                             }
                         )
-                        .clickable(enabled = !isProcessingPhoto) {
+                        .clickable(enabled = !isBusy) {
                             if (subMode != CameraSubMode.VIDEO) {
                                 if (countdownRemaining > 0) return@clickable
                                 if (timerSeconds > 0) {
@@ -1244,7 +1532,7 @@ fun CameraCaptureScreen(
                 }
 
                 IconButton(
-                    enabled = !isRecordingVideo && !isProcessingPhoto,
+                    enabled = !isRecordingVideo && !isBusy,
                     onClick = {
                         lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                             CameraSelector.LENS_FACING_FRONT
@@ -1265,7 +1553,7 @@ fun CameraCaptureScreen(
         }
     }
 
-    // --- BOTTOM SHEET PENGATURAN LENGKAP PIXEL / GCAM ---
+    // --- BOTTOM SHEET PENGATURAN FOTOGRAFI KOMPUTASIONAL ---
     if (showSettingsSheet) {
         ModalBottomSheet(
             onDismissRequest = { showSettingsSheet = false }
@@ -1277,7 +1565,7 @@ fun CameraCaptureScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Pengaturan Pixel Camera / GCam",
+                    text = "Computational Photography & Pixel Settings",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -1288,13 +1576,13 @@ fun CameraCaptureScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Pixel HDR+ Tone Engine", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                        Text("Angkat detail bayangan & pertajam mikrokontras foto", style = MaterialTheme.typography.bodySmall)
+                        Text("Multi-Frame HDR Bracketing (3-Frame)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text("Gabungkan 3 eksposur (EV-, EV 0, EV+) via Exposure Fusion", style = MaterialTheme.typography.bodySmall)
                     }
                     Switch(
-                        checked = pixelHdrEnabled,
+                        checked = hdrBracketingEnabled,
                         onCheckedChange = {
-                            pixelHdrEnabled = it
+                            hdrBracketingEnabled = it
                             notifySettingsUpdated()
                         }
                     )
@@ -1306,8 +1594,63 @@ fun CameraCaptureScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Horizon Leveler (Waterpass)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                        Text("Indikator kemiringan 0° di tengah layar", style = MaterialTheme.typography.bodySmall)
+                        Text("Night Sight Burst Denoising (4-Frame)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text("Tumpuk 4 frame malam untuk menghapus noise sensor", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(
+                        checked = burstDenoiseEnabled,
+                        onCheckedChange = {
+                            burstDenoiseEnabled = it
+                            notifySettingsUpdated()
+                        }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Matikan ISP Oversmoothing saat Burst", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text("Hindari efek cat air bawaan HP sebelum penggabungan frame", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(
+                        checked = disableIspSmoothingOnBurst,
+                        onCheckedChange = {
+                            disableIspSmoothingOnBurst = it
+                            notifySettingsUpdated()
+                        }
+                    )
+                }
+
+                if (isRawSupported) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Simpan Foto RAW (.DNG) + JPEG", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            Text("Simpan data mentah sensor 10/12-bit tanpa kompresi", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = rawCaptureEnabled,
+                            onCheckedChange = {
+                                rawCaptureEnabled = it
+                                notifySettingsUpdated()
+                            }
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Horizon Leveler (Waterpass 0°)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                     }
                     Switch(
                         checked = showHorizonLeveler,
@@ -1385,21 +1728,6 @@ fun CameraCaptureScreen(
                             notifySettingsUpdated()
                         },
                         label = { Text("4:3 (Standar)") }
-                    )
-                }
-
-                if (maxZoom > minZoom) {
-                    Text(
-                        text = String.format(Locale.US, "Zoom Digital: %.1fx", zoomRatio),
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                    Slider(
-                        value = zoomRatio,
-                        valueRange = minZoom..maxZoom,
-                        onValueChange = { newZoom ->
-                            zoomRatio = newZoom
-                            cameraInstance?.cameraControl?.setZoomRatio(newZoom)
-                        }
                     )
                 }
 

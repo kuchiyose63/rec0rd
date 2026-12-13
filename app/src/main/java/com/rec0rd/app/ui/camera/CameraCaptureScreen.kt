@@ -16,7 +16,6 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
-import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
@@ -171,7 +170,8 @@ data class CameraInitialSettings(
     val whiteBalance: WhiteBalancePreset = WhiteBalancePreset.AUTO
 )
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalCamera2Interop::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 @Composable
 fun CameraCaptureScreen(
     initialSettings: CameraInitialSettings = CameraInitialSettings(),

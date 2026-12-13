@@ -1,4 +1,4 @@
-name: Build rec0rd! APK
+name: Build Release APK
 
 on:
   workflow_dispatch:
@@ -47,8 +47,8 @@ jobs:
 
           GRADLE_FILE = Path("app/build.gradle.kts")
           CHANGELOG_MD = Path("CHANGELOG.md")
-          APP_CHANGELOG_KT = Path("app/src/main/java/com/rec0rd/app/util/AppChangelog.kt")
           RELEASE_NOTES_MD = Path("release_notes.md")
+          REPO_NAME = os.environ.get("GITHUB_REPOSITORY", "App").split("/")[-1]
 
           PREFIX_PATTERN = re.compile(
               r"^\s*(?P<type>feat|feature|new|fitur|add|tambah|buat|"
@@ -82,7 +82,7 @@ jobs:
               content = GRADLE_FILE.read_text(encoding="utf-8")
               cm = re.search(r"versionCode\s*=\s*(\d+)", content)
               nm = re.search(r"versionName\s*=\s*\"([^\"]+)\"", content)
-              return (int(cm.group(1)) if cm else 1), (nm.group(1) if nm else "2.0.0")
+              return (int(cm.group(1)) if cm else 1), (nm.group(1) if nm else "1.0.0")
 
           def get_commits_since(last_tag):
               args = ["log", "--no-merges", "--pretty=format:%h\t%s"]
@@ -103,7 +103,7 @@ jobs:
 
           last_tag = get_latest_git_tag()
           gradle_code, gradle_name = read_gradle_version()
-          base_semver = max(parse_semver(last_tag) or (0, 0, 0), parse_semver(gradle_name) or (2, 0, 0))
+          base_semver = max(parse_semver(last_tag) or (0, 0, 0), parse_semver(gradle_name) or (1, 0, 0))
           commits = get_commits_since(last_tag)
 
           major, minor, patch = base_semver
@@ -182,7 +182,7 @@ jobs:
           g_content = re.sub(r"(versionName\s*=\s*\")[^\"]+(\")", rf"\g<1>{new_version_name}\g<2>", g_content, count=1)
           GRADLE_FILE.write_text(g_content, encoding="utf-8")
 
-          header = "# Changelog rec0rd!\n\nDaftar perubahan otomatis berdasarkan riwayat commit.\n\n"
+          header = f"# Changelog {REPO_NAME}\n\nDaftar perubahan otomatis berdasarkan riwayat commit.\n\n"
           if CHANGELOG_MD.exists():
               old_text = CHANGELOG_MD.read_text(encoding="utf-8")
               idx = old_text.find("## [")
@@ -192,91 +192,35 @@ jobs:
               full_changelog = header + section_md
           CHANGELOG_MD.write_text(full_changelog, encoding="utf-8")
 
-          sections = [s.strip() for s in re.split(r"(?=^## \[)", full_changelog, flags=re.MULTILINE) if s.strip().startswith("## [")][:10]
-          blocks = []
-          for sec in sections:
-              c_lines = []
-              for rl in sec.splitlines():
-                  l = rl.strip()
-                  if l.startswith("## ["):
-                      c_lines.append(l.replace("## ", "📌 "))
-                  elif l.startswith("### "):
-                      c_lines.append("  " + l.replace("### ", ""))
-                  elif l.startswith("- "):
-                      c_lines.append("   • " + re.sub(r"\s*\(`[0-9a-f]+`\)$", "", l[2:]))
-              blocks.append("\n".join(c_lines))
-          escaped_hist = "\n\n────────────────────────\n\n".join(blocks).replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")
-
-          kt_lines = [
-              "package com.rec0rd.app.util",
-              "",
-              "import android.app.AlertDialog",
-              "import android.content.Context",
-              "import android.graphics.Color",
-              "import android.graphics.Typeface",
-              "import android.widget.ScrollView",
-              "import android.widget.TextView",
-              "",
-              "object AppChangelog {",
-              "",
-              f"    const val CURRENT_VERSION = \"{new_tag}\"",
-              "",
-              "    private val CHANGELOG_TEXT = \"\"\"",
-              escaped_hist,
-              "    \"\"\".trimIndent()",
-              "",
-              "    fun showDialog(context: Context) {",
-              "        val scrollView = ScrollView(context).apply {",
-              "            setBackgroundColor(Color.parseColor(\"#181A22\"))",
-              "            setPadding(42, 32, 42, 32)",
-              "        }",
-              "        val tv = TextView(context).apply {",
-              "            text = CHANGELOG_TEXT",
-              "            textSize = 13f",
-              "            setLineSpacing(6f, 1f)",
-              "            setTextColor(Color.parseColor(\"#E0E6ED\"))",
-              "            typeface = Typeface.SANS_SERIF",
-              "        }",
-              "        scrollView.addView(tv)",
-              "        AlertDialog.Builder(context)",
-              "            .setTitle(\"Riwayat Versi rec0rd! ($CURRENT_VERSION)\")",
-              "            .setView(scrollView)",
-              "            .setPositiveButton(\"Tutup\", null)",
-              "            .show()",
-              "    }",
-              "}",
-          ]
-          APP_CHANGELOG_KT.parent.mkdir(parents=True, exist_ok=True)
-          APP_CHANGELOG_KT.write_text("\n".join(kt_lines) + "\n", encoding="utf-8")
-
           RELEASE_NOTES_MD.write_text(
               f"{section_md}\n---\n**Info Build:** `versionCode {new_code}` • R8 Shrinked • Signed Release APK\n",
               encoding="utf-8",
           )
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"new_tag={new_tag}\nnew_version_name={new_version_name}\nnew_version_code={new_code}\n")
+              fh.write(f"new_tag={new_tag}\nnew_version_name={new_version_name}\nnew_version_code={new_code}\napp_name={REPO_NAME}\n")
           print(f"Auto-bumped ({override}): {last_tag or gradle_name} -> {new_tag} (versionCode={new_code})")
           PY
 
       - name: Decode & Verify Release Keystore
         env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 || secrets.SIGNING_KEY }}
-          KEYSTORE_PWD: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEY || secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PWD: ${{ secrets.STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS_VAL: ${{ secrets.KEY_ALIAS }}
         run: |
           set -euo pipefail
           if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PWD" ] || [ -z "$KEY_ALIAS_VAL" ]; then
-            echo "::error::Secret keystore belum lengkap (butuh KEYSTORE_BASE64/SIGNING_KEY, KEYSTORE_PASSWORD/STORE_PASSWORD, dan KEY_ALIAS)."
+            echo "::error::Secret keystore belum lengkap (butuh SIGNING_KEY/KEYSTORE_BASE64, STORE_PASSWORD/KEYSTORE_PASSWORD, dan KEY_ALIAS)."
             exit 1
           fi
-          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > app/release.jks
-          keytool -list -keystore app/release.jks -storepass "$KEYSTORE_PWD" -alias "$KEY_ALIAS_VAL" > /dev/null
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > app/release.keystore
+          cp app/release.keystore app/release.jks
+          keytool -list -keystore app/release.keystore -storepass "$KEYSTORE_PWD" -alias "$KEY_ALIAS_VAL" > /dev/null
           echo "Keystore berhasil didekode dan diverifikasi untuk alias '$KEY_ALIAS_VAL'."
 
       - name: Build Release APK (R8 + Keystore)
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ secrets.STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
@@ -288,36 +232,50 @@ jobs:
             gradle :app:assembleRelease --stacktrace
           fi
 
-      - name: Cleanup Keystore File
+      - name: Rename Release APK to App Name
+        id: rename_apk
+        run: |
+          set -euo pipefail
+          APP_NAME="${{ steps.bump.outputs.app_name }}"
+          NEW_TAG="${{ steps.bump.outputs.new_tag }}"
+          SRC_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name "*.apk" | head -n 1)
+          if [ -z "$SRC_APK" ]; then
+            echo "::error::File APK release tidak ditemukan di app/build/outputs/apk/release/"
+            exit 1
+          fi
+          DEST_APK="app/build/outputs/apk/release/${APP_NAME}-${NEW_TAG}.apk"
+          if [ "$SRC_APK" != "$DEST_APK" ]; then
+            mv "$SRC_APK" "$DEST_APK"
+          fi
+          echo "apk_path=$DEST_APK" >> "$GITHUB_OUTPUT"
+          echo "Output APK siap: $DEST_APK"
+
+      - name: Cleanup Keystore Files
         if: always()
-        run: rm -f app/release.jks
+        run: rm -f app/release.keystore app/release.jks
 
       - name: Commit Bumped Version & Changelog
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add app/build.gradle.kts CHANGELOG.md app/src/main/java/com/rec0rd/app/util/AppChangelog.kt
+          git add app/build.gradle.kts CHANGELOG.md
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): ${{ steps.bump.outputs.new_tag }} [skip ci]"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
 
-      - name: Upload Artifact APK & R8 Mapping
+      - name: Upload Artifact APK
         uses: actions/upload-artifact@v4
         with:
-          name: rec0rd-${{ steps.bump.outputs.new_tag }}-release
-          path: |
-            app/build/outputs/apk/release/app-release.apk
-            app/build/outputs/mapping/release/mapping.txt
-          if-no-files-found: warn
+          name: ${{ steps.bump.outputs.app_name }}-${{ steps.bump.outputs.new_tag }}-release
+          path: ${{ steps.rename_apk.outputs.apk_path }}
+          if-no-files-found: error
 
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.bump.outputs.new_tag }}
-          name: "rec0rd! ${{ steps.bump.outputs.new_tag }}"
+          name: "${{ steps.bump.outputs.app_name }} ${{ steps.bump.outputs.new_tag }}"
           body_path: release_notes.md
-          files: |
-            app/build/outputs/apk/release/app-release.apk
-            app/build/outputs/mapping/release/mapping.txt
-          fail_on_unmatched_files: false
+          files: ${{ steps.rename_apk.outputs.apk_path }}
+          fail_on_unmatched_files: true

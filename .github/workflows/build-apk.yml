@@ -3,8 +3,18 @@ name: Build rec0rd! APK
 on:
   workflow_dispatch:
     inputs:
+      bump_type:
+        description: 'Jenis Auto Bump (auto / patch / minor / major)'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
       tag_name:
-        description: 'Tag Release (kosongkan untuk otomatis v1.0.<nomor-run>)'
+        description: 'Tag Manual (kosongkan untuk auto bump)'
         required: false
         default: ''
 
@@ -16,6 +26,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-java@v4
         with:
@@ -26,20 +39,49 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug --stacktrace
+      - name: Auto Bump Version & Generate Changelog
+        id: bump
+        env:
+          INPUT_BUMP_TYPE: ${{ inputs.bump_type }}
+          INPUT_CUSTOM_TAG: ${{ inputs.tag_name }}
+        run: python3 .github/scripts/bump_and_changelog.py
+
+      - name: Decode Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > app/release.jks
+          fi
+
+      - name: Build Release APK (R8 + Keystore)
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Commit Bumped Version & Changelog
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/build.gradle.kts CHANGELOG.md app/src/main/java/com/rec0rd/app/util/AppChangelog.kt
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${{ steps.bump.outputs.new_tag }} [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
 
       - name: Upload Artifact APK
         uses: actions/upload-artifact@v4
         with:
-          name: rec0rd-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: rec0rd-${{ steps.bump.outputs.new_tag }}-release
+          path: app/build/outputs/apk/release/app-release.apk
 
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag_name != '' && inputs.tag_name || format('v1.0.{0}', github.run_number) }}
-          name: ${{ inputs.tag_name != '' && format('rec0rd! {0}', inputs.tag_name) || format('rec0rd! v1.0.{0}', github.run_number) }}
-          files: app/build/outputs/apk/debug/app-debug.apk
-          generate_release_notes: true
+          tag_name: ${{ steps.bump.outputs.new_tag }}
+          name: "rec0rd! ${{ steps.bump.outputs.new_tag }}"
+          body_path: release_notes.md
+          files: app/build/outputs/apk/release/app-release.apk
           fail_on_unmatched_files: true

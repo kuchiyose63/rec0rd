@@ -58,6 +58,8 @@ class RecordService : LifecycleService() {
         const val EXTRA_FLOATING_SIZE_DP = "EXTRA_FLOATING_SIZE_DP"
         const val EXTRA_FLOATING_ALPHA = "EXTRA_FLOATING_ALPHA"
         const val EXTRA_FLOATING_LABELS = "EXTRA_FLOATING_LABELS"
+        const val EXTRA_FROM_STOP_RECORD = "EXTRA_FROM_STOP_RECORD"
+        const val EXTRA_SAVED_VIDEO_URI = "EXTRA_SAVED_VIDEO_URI"
         const val CHANNEL_ID = "rec0rd_channel"
         const val NOTIFICATION_ID = 1001
         var isRecording = false
@@ -119,7 +121,7 @@ class RecordService : LifecycleService() {
                 }
             }
             ACTION_STOP -> {
-                stopRecording()
+                stopRecording(returnToApp = true)
                 stopSelf()
             }
         }
@@ -162,7 +164,7 @@ class RecordService : LifecycleService() {
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 super.onStop()
-                stopRecording()
+                stopRecording(returnToApp = true)
                 stopSelf()
             }
         }, null)
@@ -209,7 +211,7 @@ class RecordService : LifecycleService() {
                     onSwitchCamera = { facecamManager?.switchCamera() },
                     onToggleFacecamShape = { facecamManager?.toggleShape() },
                     onStopClicked = {
-                        stopRecording()
+                        stopRecording(returnToApp = true)
                         stopSelf()
                     }
                 )
@@ -241,7 +243,7 @@ class RecordService : LifecycleService() {
         return videoUri?.let { contentResolver.openFileDescriptor(it, "w")?.fileDescriptor }
     }
 
-    private fun stopRecording() {
+    private fun stopRecording(returnToApp: Boolean = false) {
         if (!isRecording) return
         isRecording = false
 
@@ -257,16 +259,37 @@ class RecordService : LifecycleService() {
         try { mediaProjection?.stop() } catch (_: Exception) {}
         mediaProjection = null
 
-        videoUri?.let { uri ->
+        val savedUri = videoUri
+        videoUri = null
+        savedUri?.let { uri ->
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.IS_PENDING, 0)
             }
             contentResolver.update(uri, values, null, null)
         }
+
+        if (returnToApp) {
+            openMainActivity(savedUri)
+        }
+    }
+
+    private fun openMainActivity(savedUri: Uri?) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_FROM_STOP_RECORD, true)
+            savedUri?.let { putExtra(EXTRA_SAVED_VIDEO_URI, it.toString()) }
+        }
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
     }
 
     override fun onDestroy() {
-        stopRecording()
+        stopRecording(returnToApp = false)
         super.onDestroy()
     }
 
@@ -288,9 +311,13 @@ class RecordService : LifecycleService() {
             this, 0, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val openAppIntent = Intent(this, MainActivity::class.java)
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
         val openPendingIntent = PendingIntent.getActivity(
-            this, 0, openAppIntent, PendingIntent.FLAG_IMMUTABLE
+            this, 0, openAppIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)

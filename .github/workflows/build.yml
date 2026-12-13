@@ -2,6 +2,17 @@ name: Build rec0rd! APK
 
 on:
   workflow_dispatch:
+    inputs:
+      bump_override:
+        description: "Mode kenaikan versi (auto, patch, minor, major)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: write
@@ -20,14 +31,14 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: '8.9'
+      - uses: gradle/actions/setup-gradle@v4
 
       - name: Auto Bump Version & Generate Changelog
         id: bump
+        env:
+          BUMP_OVERRIDE: ${{ inputs.bump_override || 'auto' }}
         run: |
-          python3 -c '
+          python3 - <<'PY'
           import os, re, subprocess
           from datetime import datetime, timezone, timedelta
           from pathlib import Path
@@ -94,23 +105,32 @@ jobs:
           commits = get_commits_since(last_tag)
 
           major, minor, patch = base_semver
-          has_breaking, has_feat = False, False
-          for _, subj in commits:
-              if "BREAKING CHANGE" in subj:
-                  has_breaking = True
-              m = PREFIX_PATTERN.match(subj)
-              if m:
-                  if m.group("breaking") == "!":
-                      has_breaking = True
-                  if m.group("type").lower() in FEAT_TYPES:
-                      has_feat = True
+          override = os.environ.get("BUMP_OVERRIDE", "auto").strip().lower()
 
-          if has_breaking:
+          if override == "major":
               next_semver = (major + 1, 0, 0)
-          elif has_feat:
+          elif override == "minor":
               next_semver = (major, minor + 1, 0)
-          else:
+          elif override == "patch":
               next_semver = (major, minor, patch + 1)
+          else:
+              has_breaking, has_feat = False, False
+              for _, subj in commits:
+                  if "BREAKING CHANGE" in subj:
+                      has_breaking = True
+                  m = PREFIX_PATTERN.match(subj)
+                  if m:
+                      if m.group("breaking") == "!":
+                          has_breaking = True
+                      if m.group("type").lower() in FEAT_TYPES:
+                          has_feat = True
+
+              if has_breaking:
+                  next_semver = (major + 1, 0, 0)
+              elif has_feat:
+                  next_semver = (major, minor + 1, 0)
+              else:
+                  next_semver = (major, minor, patch + 1)
 
           new_version_name = f"{next_semver[0]}.{next_semver[1]}.{next_semver[2]}"
           new_tag = f"v{new_version_name}"
@@ -227,27 +247,44 @@ jobs:
           APP_CHANGELOG_KT.parent.mkdir(parents=True, exist_ok=True)
           APP_CHANGELOG_KT.write_text("\n".join(kt_lines) + "\n", encoding="utf-8")
 
-          RELEASE_NOTES_MD.write_text(f"{section_md}\n---\n**Info Build:** `versionCode {new_code}` • R8 Shrinked • ARM64-v8a Signed APK\n", encoding="utf-8")
+          RELEASE_NOTES_MD.write_text(
+              f"{section_md}\n---\n**Info Build:** `versionCode {new_code}` • R8 Shrinked • Signed Release APK\n",
+              encoding="utf-8",
+          )
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"new_tag={new_tag}\nnew_version_name={new_version_name}\nnew_version_code={new_code}\n")
-          print(f"Auto-bumped: {last_tag or gradle_name} -> {new_tag} (versionCode={new_code})")
-          '
+          print(f"Auto-bumped ({override}): {last_tag or gradle_name} -> {new_tag} (versionCode={new_code})")
+          PY
 
-      - name: Decode Release Keystore
+      - name: Decode & Verify Release Keystore
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 || secrets.SIGNING_KEY }}
+          KEYSTORE_PWD: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          KEY_ALIAS_VAL: ${{ secrets.KEY_ALIAS }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d > app/release.jks
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PWD" ] || [ -z "$KEY_ALIAS_VAL" ]; then
+            echo "::error::Secret keystore belum lengkap (butuh KEYSTORE_BASE64/SIGNING_KEY, KEYSTORE_PASSWORD/STORE_PASSWORD, dan KEY_ALIAS)."
+            exit 1
           fi
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > app/release.jks
+          keytool -list -keystore app/release.jks -storepass "$KEYSTORE_PWD" -alias "$KEY_ALIAS_VAL" > /dev/null
+          echo "Keystore berhasil didekode dan diverifikasi untuk alias '$KEY_ALIAS_VAL'."
 
       - name: Build Release APK (R8 + Keystore)
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle :app:assembleRelease --stacktrace
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Cleanup Keystore File
+        if: always()
+        run: rm -f app/release.jks
 
       - name: Commit Bumped Version & Changelog
         run: |
@@ -259,11 +296,14 @@ jobs:
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
 
-      - name: Upload Artifact APK
+      - name: Upload Artifact APK & R8 Mapping
         uses: actions/upload-artifact@v4
         with:
           name: rec0rd-${{ steps.bump.outputs.new_tag }}-release
-          path: app/build/outputs/apk/release/app-release.apk
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
 
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -271,5 +311,7 @@ jobs:
           tag_name: ${{ steps.bump.outputs.new_tag }}
           name: "rec0rd! ${{ steps.bump.outputs.new_tag }}"
           body_path: release_notes.md
-          files: app/build/outputs/apk/release/app-release.apk
-          fail_on_unmatched_files: true
+          files: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/mapping/release/mapping.txt
+          fail_on_unmatched_files: false

@@ -67,7 +67,6 @@ object PixelImageProcessor {
             return@withContext applyPixelHdrToneAndClarity(frames[0], shadowBoost, isNightSight = false)
         }
 
-        // Frame tengah (EV 0) dijadikan referensi posisi utama
         val refIndex = frames.size / 2
         val refBitmap = frames[refIndex]
         val w = refBitmap.width
@@ -78,7 +77,6 @@ object PixelImageProcessor {
         refBitmap.getPixels(refPixels, 0, w, 0, 0, w, h)
         val refLum = computeLuminanceArray(refPixels)
 
-        // Precompute Look-Up Table bobot Well-Exposedness (kurva Gaussian di tengah midtone 0.5)
         val exposednessLut = FloatArray(256) { i ->
             val norm = i / 255f
             val diff = norm - 0.5f
@@ -105,7 +103,6 @@ object PixelImageProcessor {
                 shiftPixels(rawPixels, w, h, dx, dy)
             }
 
-            // Hitung bobot Mertens (Contrast * Well-Exposedness * Saturation)
             for (y in 0 until h) {
                 val row = y * w
                 val yUp = max(0, y - 1) * w
@@ -117,10 +114,8 @@ object PixelImageProcessor {
                     val g = (c ushr 8) and 0xFF
                     val b = c and 0xFF
 
-                    // Bobot 1: Well-exposedness per kanal warna
                     val wExp = exposednessLut[r] * exposednessLut[g] * exposednessLut[b]
 
-                    // Bobot 2: Kontras lokal (Laplacian sederhana)
                     val xLt = max(0, x - 1)
                     val xRt = min(w - 1, x + 1)
                     val lumC = (r * 77 + g * 150 + b * 29) shr 8
@@ -132,12 +127,10 @@ object PixelImageProcessor {
                     ) shr 2
                     val contrast = (abs(lumC - lumNeighbors) / 255f) + 0.05f
 
-                    // Bobot 3: Saturasi warna
                     val maxCh = max(r, max(g, b))
                     val minCh = min(r, min(g, b))
                     val sat = ((maxCh - minCh) / 255f) + 0.1f
 
-                    // Beri sedikit prioritas pada referensi EV 0 untuk mencegah ghosting objek bergerak
                     val baseBias = if (fIdx == refIndex) 1.25f else 1.0f
                     val weight = (wExp * contrast * sat * baseBias).coerceAtLeast(1e-4f)
 
@@ -174,7 +167,7 @@ object PixelImageProcessor {
 
     /**
      * 2. MULTI-FRAME BURST DENOISING (Night Sight / Low-Light Stacking)
-     * Menumpuk 4-5 frame beruntun:
+     * Menumpuk 4 frame beruntun:
      * - Menyelaraskan pergeseran tangan antar-frame.
      * - Menggunakan robust temporal averaging (menolak piksel objek bergerak agar tidak berbayang).
      * - Mengangkat detail gelap Night Sight tanpa mengorbankan ketajaman tekstur.
@@ -205,7 +198,6 @@ object PixelImageProcessor {
         val sumB = IntArray(totalPixels)
         val countW = IntArray(totalPixels)
 
-        // Masukkan frame referensi dengan bobot 2x sebagai jangkar ketajaman
         for (i in 0 until totalPixels) {
             val c = refPixels[i]
             sumR[i] = ((c ushr 16) and 0xFF) * 2
@@ -214,7 +206,6 @@ object PixelImageProcessor {
             countW[i] = 2
         }
 
-        // Ambang batas perbedaan luminansi untuk menolak piksel objek bergerak (anti-ghosting)
         val motionThreshold = 34
 
         for (fIdx in 1 until frames.size) {
@@ -267,10 +258,6 @@ object PixelImageProcessor {
         finalOut
     }
 
-    /**
-     * Penyelarasan posisi 2D (Block Matching SAD pada area tengah gambar)
-     * untuk mengompensasi getaran tangan saat pengambilan burst.
-     */
     private fun estimateTranslationShift(
         refLum: IntArray,
         targetLum: IntArray,
@@ -288,7 +275,6 @@ object PixelImageProcessor {
         var bestDy = 0
         var bestScore = Long.MAX_VALUE
 
-        // Langkah kasar (step 2px) terlebih dahulu agar sangat cepat
         for (dy in -maxShift..maxShift step 2) {
             for (dx in -maxShift..maxShift step 2) {
                 val score = computeSad(refLum, targetLum, w, startX, endX, startY, endY, dx, dy, sampleStep = 6)
@@ -300,7 +286,6 @@ object PixelImageProcessor {
             }
         }
 
-        // Penghalusan sub-langkah (±1px di sekitar titik terbaik)
         for (dy in (bestDy - 1)..(bestDy + 1)) {
             for (dx in (bestDx - 1)..(bestDx + 1)) {
                 if (dx < -maxShift || dx > maxShift || dy < -maxShift || dy > maxShift) continue
@@ -369,9 +354,6 @@ object PixelImageProcessor {
         return (r * 77 + g * 150 + b * 29) shr 8
     }
 
-    /**
-     * Pemrosesan single-file untuk mode Portrait / fallback.
-     */
     suspend fun enhancePhotoInPlace(
         context: Context,
         photoUri: Uri,

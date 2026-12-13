@@ -38,7 +38,224 @@ jobs:
         env:
           INPUT_BUMP_TYPE: ${{ github.event.inputs.bump_type || 'auto' }}
           INPUT_CUSTOM_TAG: ${{ github.event.inputs.tag_name || '' }}
-        run: python3 .github/scripts/bump_and_changelog.py
+        run: |
+          python3 - <<'EOF'
+          import os, re, subprocess
+          from datetime import datetime, timezone, timedelta
+          from pathlib import Path
+
+          GRADLE_FILE = Path("app/build.gradle.kts")
+          CHANGELOG_MD = Path("CHANGELOG.md")
+          APP_CHANGELOG_KT = Path("app/src/main/java/com/rec0rd/app/util/AppChangelog.kt")
+          RELEASE_NOTES_MD = Path("release_notes.md")
+
+          PREFIX_PATTERN = re.compile(
+              r"^\s*(?P<type>feat|feature|new|fitur|add|tambah|buat|"
+              r"fix|bugfix|hotfix|perbaikan|perbaiki|benerin|"
+              r"perf|refactor|update|improve|optimasi|ubah|ganti|upgrade|ui|style|"
+              r"chore|docs|ci|build|test|hapus|remove)"
+              r"(?:\((?P<scope>[^)]+)\))?"
+              r"(?P<breaking>!)?"
+              r"\s*(?::|-|\s)\s*(?P<desc>.+)$",
+              re.IGNORECASE,
+          )
+
+          FEAT_TYPES = {"feat", "feature", "new", "fitur", "add", "tambah", "buat"}
+          FIX_TYPES = {"fix", "bugfix", "hotfix", "perbaikan", "perbaiki", "benerin"}
+          IMPROVE_TYPES = {"perf", "refactor", "update", "improve", "optimasi", "ubah", "ganti", "upgrade", "ui", "style"}
+
+          def run_git(args):
+              return subprocess.run(["git", *args], capture_output=True, text=True, check=False).stdout.strip()
+
+          def parse_semver(tag_str):
+              m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", tag_str.strip())
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+          def get_latest_git_tag():
+              for line in run_git(["tag", "--list", "v*", "--sort=-v:refname"]).splitlines():
+                  if parse_semver(line.strip()):
+                      return line.strip()
+              return ""
+
+          def read_gradle_version():
+              content = GRADLE_FILE.read_text(encoding="utf-8")
+              cm = re.search(r"versionCode\s*=\s*(\d+)", content)
+              nm = re.search(r'versionName\s*=\s*"([^"]+)"', content)
+              return (int(cm.group(1)) if cm else 1), (nm.group(1) if nm else "2.0.0")
+
+          def get_commits_since(last_tag):
+              args = ["log", "--no-merges", "--pretty=format:%h\t%s"]
+              if last_tag:
+                  args.insert(1, f"{last_tag}..HEAD")
+              else:
+                  args.extend(["-n", "30"])
+              commits = []
+              for line in run_git(args).splitlines():
+                  if "\t" not in line:
+                      continue
+                  h, subj = line.split("\t", 1)
+                  subj = subj.strip()
+                  if not subj or "[skip ci]" in subj.lower() or subj.lower().startswith("chore(release):"):
+                      continue
+                  commits.append((h.strip(), subj))
+              return commits
+
+          bump_mode = os.getenv("INPUT_BUMP_TYPE", "auto").strip().lower()
+          custom_tag = os.getenv("INPUT_CUSTOM_TAG", "").strip()
+
+          last_tag = get_latest_git_tag()
+          gradle_code, gradle_name = read_gradle_version()
+          base_semver = max(parse_semver(last_tag) or (0, 0, 0), parse_semver(gradle_name) or (2, 0, 0))
+          commits = get_commits_since(last_tag)
+
+          parsed_custom = parse_semver(custom_tag) if custom_tag else None
+          if parsed_custom:
+              next_semver = parsed_custom
+          else:
+              major, minor, patch = base_semver
+              if bump_mode == "major":
+                  next_semver = (major + 1, 0, 0)
+              elif bump_mode == "minor":
+                  next_semver = (major, minor + 1, 0)
+              elif bump_mode == "patch":
+                  next_semver = (major, minor, patch + 1)
+              else:
+                  has_breaking, has_feat = False, False
+                  for _, subj in commits:
+                      if "BREAKING CHANGE" in subj:
+                          has_breaking = True
+                      m = PREFIX_PATTERN.match(subj)
+                      if m:
+                          if m.group("breaking") == "!":
+                              has_breaking = True
+                          if m.group("type").lower() in FEAT_TYPES:
+                              has_feat = True
+                  if has_breaking:
+                      next_semver = (major + 1, 0, 0)
+                  elif has_feat:
+                      next_semver = (major, minor + 1, 0)
+                  else:
+                      next_semver = (major, minor, patch + 1)
+
+          new_version_name = f"{next_semver[0]}.{next_semver[1]}.{next_semver[2]}"
+          new_tag = f"v{new_version_name}"
+          new_code = gradle_code + 1
+
+          buckets = {"feat": [], "fix": [], "improve": [], "other": []}
+          for h, subj in commits:
+              m = PREFIX_PATTERN.match(subj)
+              if m:
+                  ctype = m.group("type").lower()
+                  scope = m.group("scope")
+                  desc = m.group("desc").strip()
+                  desc = desc[0].upper() + desc[1:] if desc else subj
+                  label = f"[{scope}] {desc}" if scope else desc
+                  entry = f"{label} (`{h}`)"
+                  if ctype in FEAT_TYPES:
+                      buckets["feat"].append(entry)
+                  elif ctype in FIX_TYPES:
+                      buckets["fix"].append(entry)
+                  elif ctype in IMPROVE_TYPES:
+                      buckets["improve"].append(entry)
+                  else:
+                      buckets["other"].append(entry)
+              else:
+                  clean = subj[0].upper() + subj[1:]
+                  buckets["other"].append(f"{clean} (`{h}`)")
+
+          wib = timezone(timedelta(hours=7))
+          date_str = datetime.now(wib).strftime("%Y-%m-%d %H:%M WIB")
+          lines = [f"## [{new_tag}] - {date_str}", ""]
+          for title, key in [
+              ("### ✨ Fitur Baru", "feat"),
+              ("### 🐛 Perbaikan Bug", "fix"),
+              ("### ⚡ Peningkatan & Optimasi", "improve"),
+              ("### 🔧 Pemeliharaan & Lainnya", "other"),
+          ]:
+              if buckets[key]:
+                  lines.append(title)
+                  lines.extend(f"- {item}" for item in buckets[key])
+                  lines.append("")
+          if len(lines) == 2:
+              lines.extend(["### 🔧 Pemeliharaan & Rilis", "- Pembaruan kompilasi rilis dan optimasi aplikasi.", ""])
+          section_md = "\n".join(lines).strip() + "\n"
+
+          g_content = GRADLE_FILE.read_text(encoding="utf-8")
+          g_content = re.sub(r"(versionCode\s*=\s*)\d+", rf"\g<1>{new_code}", g_content, count=1)
+          g_content = re.sub(r'(versionName\s*=\s*")[^"]+(")', rf'\g<1>{new_version_name}\g<2>', g_content, count=1)
+          GRADLE_FILE.write_text(g_content, encoding="utf-8")
+
+          header = "# Changelog rec0rd!\n\nDaftar perubahan otomatis berdasarkan riwayat commit.\n\n"
+          if CHANGELOG_MD.exists():
+              old_text = CHANGELOG_MD.read_text(encoding="utf-8")
+              idx = old_text.find("## [")
+              body = old_text[idx:].strip() if idx != -1 else ""
+              full_changelog = header + section_md + ("\n" + body + "\n" if body else "")
+          else:
+              full_changelog = header + section_md
+          CHANGELOG_MD.write_text(full_changelog, encoding="utf-8")
+
+          sections = [s.strip() for s in re.split(r"(?=^## \[)", full_changelog, flags=re.MULTILINE) if s.strip().startswith("## [")][:10]
+          blocks = []
+          for sec in sections:
+              c_lines = []
+              for rl in sec.splitlines():
+                  l = rl.strip()
+                  if l.startswith("## ["):
+                      c_lines.append(l.replace("## ", "📌 "))
+                  elif l.startswith("### "):
+                      c_lines.append("  " + l.replace("### ", ""))
+                  elif l.startswith("- "):
+                      c_lines.append("   • " + re.sub(r"\s*\(`[0-9a-f]+`\)$", "", l[2:]))
+              blocks.append("\n".join(c_lines))
+          escaped_hist = "\n\n────────────────────────\n\n".join(blocks).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+
+          APP_CHANGELOG_KT.parent.mkdir(parents=True, exist_ok=True)
+          APP_CHANGELOG_KT.write_text(f"""package com.rec0rd.app.util
+
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          object AppChangelog {{
+
+              const val CURRENT_VERSION = "{new_tag}"
+
+              private val CHANGELOG_TEXT = \"\"\"
+          {escaped_hist}
+              \"\"\".trimIndent()
+
+              fun showDialog(context: Context) {{
+                  val scrollView = ScrollView(context).apply {{
+                      setBackgroundColor(Color.parseColor("#181A22"))
+                      setPadding(42, 32, 42, 32)
+                  }}
+                  val tv = TextView(context).apply {{
+                      text = CHANGELOG_TEXT
+                      textSize = 13f
+                      setLineSpacing(6f, 1f)
+                      setTextColor(Color.parseColor("#E0E6ED"))
+                      typeface = Typeface.SANS_SERIF
+                  }}
+                  scrollView.addView(tv)
+                  AlertDialog.Builder(context)
+                      .setTitle("Riwayat Versi rec0rd! ($CURRENT_VERSION)")
+                      .setView(scrollView)
+                      .setPositiveButton("Tutup", null)
+                      .show()
+              }}
+          }}
+          """, encoding="utf-8")
+
+          RELEASE_NOTES_MD.write_text(f"{section_md}\n---\n**Info Build:** `versionCode {new_code}` • R8 Shrinked • ARM64-v8a Signed APK\n", encoding="utf-8")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"new_tag={new_tag}\nnew_version_name={new_version_name}\nnew_version_code={new_code}\n")
+          print(f"Auto-bumped: {last_tag or gradle_name} -> {new_tag} (versionCode={new_code})")
+          EOF
 
       - name: Decode Release Keystore
         env:

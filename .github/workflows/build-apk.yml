@@ -2,15 +2,6 @@ name: Build rec0rd! APK
 
 on:
   workflow_dispatch:
-    inputs:
-      bump_type:
-        description: 'Jenis Auto Bump (auto / patch / minor / major)'
-        required: false
-        default: 'auto'
-      tag_name:
-        description: 'Tag Manual (kosongkan untuk auto bump)'
-        required: false
-        default: ''
 
 permissions:
   contents: write
@@ -35,11 +26,8 @@ jobs:
 
       - name: Auto Bump Version & Generate Changelog
         id: bump
-        env:
-          INPUT_BUMP_TYPE: ${{ github.event.inputs.bump_type || 'auto' }}
-          INPUT_CUSTOM_TAG: ${{ github.event.inputs.tag_name || '' }}
         run: |
-          python3 - <<'EOF'
+          python3 -c '
           import os, re, subprocess
           from datetime import datetime, timezone, timedelta
           from pathlib import Path
@@ -80,7 +68,7 @@ jobs:
           def read_gradle_version():
               content = GRADLE_FILE.read_text(encoding="utf-8")
               cm = re.search(r"versionCode\s*=\s*(\d+)", content)
-              nm = re.search(r'versionName\s*=\s*"([^"]+)"', content)
+              nm = re.search(r"versionName\s*=\s*\"([^\"]+)\"", content)
               return (int(cm.group(1)) if cm else 1), (nm.group(1) if nm else "2.0.0")
 
           def get_commits_since(last_tag):
@@ -100,42 +88,29 @@ jobs:
                   commits.append((h.strip(), subj))
               return commits
 
-          bump_mode = os.getenv("INPUT_BUMP_TYPE", "auto").strip().lower()
-          custom_tag = os.getenv("INPUT_CUSTOM_TAG", "").strip()
-
           last_tag = get_latest_git_tag()
           gradle_code, gradle_name = read_gradle_version()
           base_semver = max(parse_semver(last_tag) or (0, 0, 0), parse_semver(gradle_name) or (2, 0, 0))
           commits = get_commits_since(last_tag)
 
-          parsed_custom = parse_semver(custom_tag) if custom_tag else None
-          if parsed_custom:
-              next_semver = parsed_custom
+          major, minor, patch = base_semver
+          has_breaking, has_feat = False, False
+          for _, subj in commits:
+              if "BREAKING CHANGE" in subj:
+                  has_breaking = True
+              m = PREFIX_PATTERN.match(subj)
+              if m:
+                  if m.group("breaking") == "!":
+                      has_breaking = True
+                  if m.group("type").lower() in FEAT_TYPES:
+                      has_feat = True
+
+          if has_breaking:
+              next_semver = (major + 1, 0, 0)
+          elif has_feat:
+              next_semver = (major, minor + 1, 0)
           else:
-              major, minor, patch = base_semver
-              if bump_mode == "major":
-                  next_semver = (major + 1, 0, 0)
-              elif bump_mode == "minor":
-                  next_semver = (major, minor + 1, 0)
-              elif bump_mode == "patch":
-                  next_semver = (major, minor, patch + 1)
-              else:
-                  has_breaking, has_feat = False, False
-                  for _, subj in commits:
-                      if "BREAKING CHANGE" in subj:
-                          has_breaking = True
-                      m = PREFIX_PATTERN.match(subj)
-                      if m:
-                          if m.group("breaking") == "!":
-                              has_breaking = True
-                          if m.group("type").lower() in FEAT_TYPES:
-                              has_feat = True
-                  if has_breaking:
-                      next_semver = (major + 1, 0, 0)
-                  elif has_feat:
-                      next_semver = (major, minor + 1, 0)
-                  else:
-                      next_semver = (major, minor, patch + 1)
+              next_semver = (major, minor, patch + 1)
 
           new_version_name = f"{next_semver[0]}.{next_semver[1]}.{next_semver[2]}"
           new_tag = f"v{new_version_name}"
@@ -182,7 +157,7 @@ jobs:
 
           g_content = GRADLE_FILE.read_text(encoding="utf-8")
           g_content = re.sub(r"(versionCode\s*=\s*)\d+", rf"\g<1>{new_code}", g_content, count=1)
-          g_content = re.sub(r'(versionName\s*=\s*")[^"]+(")', rf'\g<1>{new_version_name}\g<2>', g_content, count=1)
+          g_content = re.sub(r"(versionName\s*=\s*\")[^\"]+(\")", rf"\g<1>{new_version_name}\g<2>", g_content, count=1)
           GRADLE_FILE.write_text(g_content, encoding="utf-8")
 
           header = "# Changelog rec0rd!\n\nDaftar perubahan otomatis berdasarkan riwayat commit.\n\n"
@@ -208,54 +183,56 @@ jobs:
                   elif l.startswith("- "):
                       c_lines.append("   • " + re.sub(r"\s*\(`[0-9a-f]+`\)$", "", l[2:]))
               blocks.append("\n".join(c_lines))
-          escaped_hist = "\n\n────────────────────────\n\n".join(blocks).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+          escaped_hist = "\n\n────────────────────────\n\n".join(blocks).replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")
 
+          kt_lines = [
+              "package com.rec0rd.app.util",
+              "",
+              "import android.app.AlertDialog",
+              "import android.content.Context",
+              "import android.graphics.Color",
+              "import android.graphics.Typeface",
+              "import android.widget.ScrollView",
+              "import android.widget.TextView",
+              "",
+              "object AppChangelog {",
+              "",
+              f"    const val CURRENT_VERSION = \"{new_tag}\"",
+              "",
+              "    private val CHANGELOG_TEXT = \"\"\"",
+              escaped_hist,
+              "    \"\"\".trimIndent()",
+              "",
+              "    fun showDialog(context: Context) {",
+              "        val scrollView = ScrollView(context).apply {",
+              "            setBackgroundColor(Color.parseColor(\"#181A22\"))",
+              "            setPadding(42, 32, 42, 32)",
+              "        }",
+              "        val tv = TextView(context).apply {",
+              "            text = CHANGELOG_TEXT",
+              "            textSize = 13f",
+              "            setLineSpacing(6f, 1f)",
+              "            setTextColor(Color.parseColor(\"#E0E6ED\"))",
+              "            typeface = Typeface.SANS_SERIF",
+              "        }",
+              "        scrollView.addView(tv)",
+              "        AlertDialog.Builder(context)",
+              "            .setTitle(\"Riwayat Versi rec0rd! ($CURRENT_VERSION)\")",
+              "            .setView(scrollView)",
+              "            .setPositiveButton(\"Tutup\", null)",
+              "            .show()",
+              "    }",
+              "}",
+          ]
           APP_CHANGELOG_KT.parent.mkdir(parents=True, exist_ok=True)
-          APP_CHANGELOG_KT.write_text(f"""package com.rec0rd.app.util
-
-          import android.app.AlertDialog
-          import android.content.Context
-          import android.graphics.Color
-          import android.graphics.Typeface
-          import android.widget.ScrollView
-          import android.widget.TextView
-
-          object AppChangelog {{
-
-              const val CURRENT_VERSION = "{new_tag}"
-
-              private val CHANGELOG_TEXT = \"\"\"
-          {escaped_hist}
-              \"\"\".trimIndent()
-
-              fun showDialog(context: Context) {{
-                  val scrollView = ScrollView(context).apply {{
-                      setBackgroundColor(Color.parseColor("#181A22"))
-                      setPadding(42, 32, 42, 32)
-                  }}
-                  val tv = TextView(context).apply {{
-                      text = CHANGELOG_TEXT
-                      textSize = 13f
-                      setLineSpacing(6f, 1f)
-                      setTextColor(Color.parseColor("#E0E6ED"))
-                      typeface = Typeface.SANS_SERIF
-                  }}
-                  scrollView.addView(tv)
-                  AlertDialog.Builder(context)
-                      .setTitle("Riwayat Versi rec0rd! ($CURRENT_VERSION)")
-                      .setView(scrollView)
-                      .setPositiveButton("Tutup", null)
-                      .show()
-              }}
-          }}
-          """, encoding="utf-8")
+          APP_CHANGELOG_KT.write_text("\n".join(kt_lines) + "\n", encoding="utf-8")
 
           RELEASE_NOTES_MD.write_text(f"{section_md}\n---\n**Info Build:** `versionCode {new_code}` • R8 Shrinked • ARM64-v8a Signed APK\n", encoding="utf-8")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"new_tag={new_tag}\nnew_version_name={new_version_name}\nnew_version_code={new_code}\n")
           print(f"Auto-bumped: {last_tag or gradle_name} -> {new_tag} (versionCode={new_code})")
-          EOF
+          '
 
       - name: Decode Release Keystore
         env:

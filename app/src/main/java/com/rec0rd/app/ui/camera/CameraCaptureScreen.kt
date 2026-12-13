@@ -128,6 +128,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 enum class CameraSubMode(val title: String) {
@@ -337,7 +338,6 @@ fun CameraCaptureScreen(
                     .requireLensFacing(lensFacing)
                     .build()
 
-                // Cek apakah sensor mendukung RAW (DNG)
                 val baseCameraInfo = runCatching {
                     cameraProvider.getCameraInfo(baseSelector)
                 }.getOrNull()
@@ -351,7 +351,6 @@ fun CameraCaptureScreen(
                 isRawSupported = rawSupportedNow
                 val useRawNow = rawSupportedNow && rawCaptureEnabled && subMode == CameraSubMode.PHOTO
 
-                // Gunakan hardware extension hanya untuk mode Portrait atau jika multi-frame custom dimatikan
                 val desiredExtMode = when {
                     useRawNow -> ExtensionMode.NONE
                     subMode == CameraSubMode.PORTRAIT -> ExtensionMode.BOKEH
@@ -421,7 +420,6 @@ fun CameraCaptureScreen(
                                     CaptureRequest.CONTROL_AWB_MODE,
                                     whiteBalance.awbMode
                                 )
-                                // Matikan oversmoothing & sharpening agresif bawaan ISP saat burst multi-frame
                                 if (isMultiFrameBurstActive && disableIspSmoothingOnBurst) {
                                     setCaptureRequestOption(
                                         CaptureRequest.NOISE_REDUCTION_MODE,
@@ -545,9 +543,6 @@ fun CameraCaptureScreen(
         showGcamSliders = true
     }
 
-    /**
-     * Mengambil 1 frame in-memory sebagai Bitmap (untuk Multi-Frame Bracketing / Burst Denoise).
-     */
     suspend fun captureInMemoryFrame(capture: ImageCapture): Bitmap? =
         suspendCancellableCoroutine { cont ->
             capture.takePicture(
@@ -569,9 +564,6 @@ fun CameraCaptureScreen(
             )
         }
 
-    /**
-     * Menyimpan Bitmap hasil penggabungan komputasional ke MediaStore Pictures/rec0rd!.
-     */
     suspend fun saveBitmapToGallery(bitmap: Bitmap, tagPrefix: String): Uri? =
         withContext(Dispatchers.IO) {
             val fileName = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
@@ -602,7 +594,7 @@ fun CameraCaptureScreen(
 
         val useRawNow = isRawSupported && rawCaptureEnabled && subMode == CameraSubMode.PHOTO
 
-        // JALUR A: SIMPAN RAW (.DNG) + JPEG BERSAMAAN (CameraX 1.6.2 Native RAW)
+        // JALUR A: SIMPAN RAW (.DNG) + JPEG BERSAMAAN (CameraX Native RAW)
         if (useRawNow) {
             processingStatusText = "Menyimpan RAW (.DNG) + JPEG..."
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
@@ -682,7 +674,6 @@ fun CameraCaptureScreen(
                     for ((idx, evTarget) in evSteps.withIndex()) {
                         processingStatusText = "HDR+ Bracketing (${idx + 1}/3)..."
                         cam.cameraControl.setExposureCompensationIndex(evTarget)
-                        // Beri waktu singkat sensor menyesuaikan eksposur
                         delay(110L)
                         val frame = captureInMemoryFrame(capture)
                         if (frame != null) {
@@ -690,7 +681,6 @@ fun CameraCaptureScreen(
                         }
                     }
                 } finally {
-                    // Kembalikan EV ke posisi awal pengguna
                     cam.cameraControl.setExposureCompensationIndex(baseEv)
                 }
 
@@ -983,7 +973,6 @@ fun CameraCaptureScreen(
                         }
                     }
 
-                    // Tombol Cepat RAW+JPG (muncul jika sensor mendukung RAW_SENSOR)
                     if (isRawSupported && subMode == CameraSubMode.PHOTO) {
                         Surface(
                             shape = RoundedCornerShape(14.dp),

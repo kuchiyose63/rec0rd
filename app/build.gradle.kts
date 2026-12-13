@@ -2,7 +2,6 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
-    id("com.mikepenz.aboutlibraries.plugin")
 }
 
 android {
@@ -69,14 +68,15 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // CameraX (FacecamOverlayManager)
+    // CameraX (Facecam Overlay + Mode Camera Foto & Video)
     val cameraxVersion = "1.4.1"
     implementation("androidx.camera:camera-core:$cameraxVersion")
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
+    implementation("androidx.camera:camera-video:$cameraxVersion")
 
-    // ML Kit Selfie Segmentation (FacecamOverlayManager)
+    // ML Kit Selfie Segmentation
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
     // AndroidX Media3 (VideoEditorActivity)
@@ -86,11 +86,6 @@ dependencies {
     implementation("androidx.media3:media3-transformer:$media3Version")
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
-
-    // AboutLibraries (OpenSourceLicensesScreen & R.raw.aboutlibraries)
-    val aboutLibsVersion = "11.6.3"
-    implementation("com.mikepenz:aboutlibraries-core:$aboutLibsVersion")
-    implementation("com.mikepenz:aboutlibraries-compose-m3:$aboutLibsVersion")
 
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

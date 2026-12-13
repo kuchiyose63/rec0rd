@@ -20,9 +20,20 @@ android {
             useSupportLibrary = true
         }
 
-        // Hanya sertakan library native 64-bit modern agar ukuran APK jauh lebih ringan
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            val keystoreFile = file("release.jks")
+            if (keystoreFile.exists()) {
+                storeFile = keystoreFile
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
         }
     }
 
@@ -34,8 +45,17 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Memungkinkan APK release langsung di-install dari GitHub Actions
-            signingConfig = signingConfigs.getByName("debug")
+
+            val hasReleaseKeystore = file("release.jks").exists() &&
+                !System.getenv("KEYSTORE_PASSWORD").isNullOrEmpty() &&
+                !System.getenv("KEY_ALIAS").isNullOrEmpty() &&
+                !System.getenv("KEY_PASSWORD").isNullOrEmpty()
+
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             isMinifyEnabled = false
@@ -79,13 +99,13 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
 
-    // CameraX Ringan (Khusus Facecam Overlay saat Record / Live)
+    // CameraX Ringan (Facecam Overlay)
     val cameraxVersion = "1.5.3"
     implementation("androidx.camera:camera-core:$cameraxVersion")
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
 
-    // ML Kit Selfie Segmentation (Untuk Facecam Auto Cutout)
+    // ML Kit Selfie Segmentation (Facecam Auto Cutout)
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
     // AndroidX Media3 (VideoEditorActivity)

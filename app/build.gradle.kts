@@ -70,8 +70,8 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // CameraX + Extensions (HDR, Night Sight, Portrait Bokeh, Video Stabilization)
-    val cameraxVersion = "1.4.1"
+    // CameraX 1.6.2 (Extensions HDR/Night/Bokeh + Native RAW DNG + Stabilisasi Video)
+    val cameraxVersion = "1.6.2"
     implementation("androidx.camera:camera-core:$cameraxVersion")
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")

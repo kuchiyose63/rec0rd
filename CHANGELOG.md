@@ -1,6 +1,38 @@
-# Changelog — rec0rd!
+# Changelog rec0rd!
 
-Semua catatan perubahan penting pada proyek **rec0rd!** didokumentasikan di file ini.
+Daftar perubahan otomatis berdasarkan riwayat commit.
+
+## [v2.1.0] - 2026-12-13 19:11 WIB
+
+### ✨ Fitur Baru
+- Create .github/workflows/build.yml (`8d12ab0`)
+- Create .github/scripts/bump_and_changelog.py (`e93b373`)
+- Create .github/workflows/build-apk.yml (`9f65a83`)
+- Create app/proguard-rules.pro (`289b657`)
+- Create .github/workflows/scripts/bump_and_changelog.py (`f76101e`)
+- Create app/src/main/java/com/rec0rd/app/service/LiveStreamService.kt (`3e161f6`)
+- Create app/src/main/java/com/rec0rd/app/engine/stream/ScreenRtmpStreamer.kt (`9ca5f36`)
+- Create app/src/main/java/com/rec0rd/app/engine/stream/RtmpPublisher.kt (`8824670`)
+
+### ⚡ Peningkatan & Optimasi
+- Build.gradle.kts (`9fd7dc6`)
+- Build-apk.yml (`e7906e7`)
+- Build-apk.yml (`fbe83cc`)
+- Build-apk.yml (`067c32a`)
+- Build.gradle.kts (`13229de`)
+- AppChangelog.kt (`390924b`)
+- Build-apk.yml (`fd71b5a`)
+- MainActivity.kt (`da785c7`)
+- AndroidManifest.xml (`a332fca`)
+- Build.gradle.kts (`2ff7648`)
+
+### 🔧 Pemeliharaan & Lainnya
+- Delete .github/workflows/build-apk.yml (`7aaa78d`)
+- Delete .github/scripts/bump_and_changelog.py (`f45c844`)
+- Delete .github/workflows/scripts/bump_and_changelog.py (`a092161`)
+- Delete .github/workflows/build-apk.yml (`5127743`)
+- Delete app/src/main/java/com/rec0rd/app/ui/camera/CameraCaptureScreen.kt (`4264cd5`)
+- Delete app/src/main/java/com/rec0rd/app/ui/camera/PixelImageProcessor.kt (`d6489cd`)
 
 ## [v1.4] - 2026-12-06
 ### Ditambahkan

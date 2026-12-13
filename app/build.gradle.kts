@@ -99,11 +99,12 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
 
-    // CameraX Ringan (Facecam Overlay)
+    // CameraX (Termasuk camera-view untuk PreviewView FacecamOverlayManager)
     val cameraxVersion = "1.5.3"
     implementation("androidx.camera:camera-core:$cameraxVersion")
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
 
     // ML Kit Selfie Segmentation (Facecam Auto Cutout)
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")

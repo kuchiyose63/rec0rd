@@ -9,9 +9,16 @@ import android.widget.TextView
 
 object AppChangelog {
 
-    const val CURRENT_VERSION = "v2.1.0"
+    const val CURRENT_VERSION = "v2.1.1"
 
     private val CHANGELOG_TEXT = """
+📌 [v2.1.1] - 2026-12-13 19:54 WIB
+  ⚡ Peningkatan & Optimasi
+   • Build.yml
+   • Build.yml
+
+────────────────────────
+
 📌 [v2.1.0] - 2026-12-13 19:11 WIB
   ✨ Fitur Baru
    • Create .github/workflows/build.yml

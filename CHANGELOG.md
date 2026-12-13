@@ -2,6 +2,12 @@
 
 Daftar perubahan otomatis berdasarkan riwayat commit.
 
+## [v2.1.1] - 2026-12-13 19:54 WIB
+
+### ⚡ Peningkatan & Optimasi
+- Build.yml (`28b1d6f`)
+- Build.yml (`fd5c807`)
+
 ## [v2.1.0] - 2026-12-13 19:11 WIB
 
 ### ✨ Fitur Baru

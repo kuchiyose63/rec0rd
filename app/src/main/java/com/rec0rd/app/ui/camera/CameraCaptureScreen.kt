@@ -6,10 +6,9 @@ import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -44,6 +43,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
@@ -54,7 +54,6 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -98,58 +97,45 @@ enum class CameraSubMode {
     PHOTO, VIDEO
 }
 
-enum class VideoQualityOption(val label: String, val quality: Quality) {
-    HD_720("720p HD", Quality.HD),
-    FHD_1080("1080p FHD", Quality.FHD),
-    UHD_4K("4K UHD", Quality.UHD)
+enum class VideoQualityOption(val shortLabel: String, val label: String, val quality: Quality) {
+    HD_720("720p", "720p HD", Quality.HD),
+    FHD_1080("1080p", "1080p FHD", Quality.FHD),
+    UHD_4K("4K", "4K UHD", Quality.UHD)
 }
+
+data class CameraInitialSettings(
+    val subMode: CameraSubMode = CameraSubMode.PHOTO,
+    val lensFacing: Int = CameraSelector.LENS_FACING_BACK,
+    val videoQuality: VideoQualityOption = VideoQualityOption.FHD_1080,
+    val useRatio16x9: Boolean = true,
+    val timerSeconds: Int = 0,
+    val flashMode: Int = ImageCapture.FLASH_MODE_OFF,
+    val showGrid: Boolean = true
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CameraCaptureScreen(
-    onMediaSaved: (Uri, Boolean) -> Unit = { _, _ -> }
+    initialSettings: CameraInitialSettings = CameraInitialSettings(),
+    onSettingsChanged: (CameraInitialSettings) -> Unit = {},
+    onMediaSaved: (Uri, Boolean) -> Unit = { _, _ -> },
+    onClose: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
 
-    var hasPermissions by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-        )
-    }
-
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { result ->
-        hasPermissions = result[Manifest.permission.CAMERA] == true
-    }
-
-    LaunchedEffect(Unit) {
-        if (!hasPermissions) {
-            permissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.CAMERA,
-                    Manifest.permission.RECORD_AUDIO
-                )
-            )
-        }
-    }
-
-    // State mode & custom settings
-    var subMode by remember { mutableStateOf(CameraSubMode.PHOTO) }
-    var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
-    var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
+    var subMode by remember { mutableStateOf(initialSettings.subMode) }
+    var lensFacing by remember { mutableIntStateOf(initialSettings.lensFacing) }
+    var flashMode by remember { mutableIntStateOf(initialSettings.flashMode) }
     var torchEnabled by remember { mutableStateOf(false) }
-    var showGrid by remember { mutableStateOf(true) }
-    var timerSeconds by remember { mutableIntStateOf(0) }
+    var showGrid by remember { mutableStateOf(initialSettings.showGrid) }
+    var timerSeconds by remember { mutableIntStateOf(initialSettings.timerSeconds) }
     var countdownRemaining by remember { mutableIntStateOf(0) }
-    var selectedQuality by remember { mutableStateOf(VideoQualityOption.FHD_1080) }
-    var useRatio16x9 by remember { mutableStateOf(true) }
+    var selectedQuality by remember { mutableStateOf(initialSettings.videoQuality) }
+    var useRatio16x9 by remember { mutableStateOf(initialSettings.useRatio16x9) }
     var showSettingsSheet by remember { mutableStateOf(false) }
 
-    // Camera control states
     var cameraInstance by remember { mutableStateOf<Camera?>(null) }
     var zoomRatio by remember { mutableFloatStateOf(1f) }
     var minZoom by remember { mutableFloatStateOf(1f) }
@@ -158,12 +144,25 @@ fun CameraCaptureScreen(
     var minExposure by remember { mutableIntStateOf(0) }
     var maxExposure by remember { mutableIntStateOf(0) }
 
-    // Capture & Recording states
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
     var isRecordingVideo by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableLongStateOf(0L) }
+
+    fun notifySettingsUpdated() {
+        onSettingsChanged(
+            CameraInitialSettings(
+                subMode = subMode,
+                lensFacing = lensFacing,
+                videoQuality = selectedQuality,
+                useRatio16x9 = useRatio16x9,
+                timerSeconds = timerSeconds,
+                flashMode = flashMode,
+                showGrid = showGrid
+            )
+        )
+    }
 
     val previewView = remember {
         PreviewView(context).apply {
@@ -181,15 +180,14 @@ fun CameraCaptureScreen(
         }
     }
 
-    // Re-bind CameraX setiap kali lensa, sub-mode, kualitas, atau aspect ratio berubah
-    LaunchedEffect(hasPermissions, lensFacing, subMode, selectedQuality, useRatio16x9) {
-        if (!hasPermissions) return@LaunchedEffect
-
+    LaunchedEffect(lensFacing, subMode, selectedQuality, useRatio16x9) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
+            @Suppress("DEPRECATION")
             val aspectRatio = if (useRatio16x9) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
 
+            @Suppress("DEPRECATION")
             val preview = Preview.Builder()
                 .setTargetAspectRatio(aspectRatio)
                 .build()
@@ -202,6 +200,7 @@ fun CameraCaptureScreen(
             try {
                 cameraProvider.unbindAll()
                 val boundCamera = if (subMode == CameraSubMode.PHOTO) {
+                    @Suppress("DEPRECATION")
                     val imgCap = ImageCapture.Builder()
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                         .setTargetAspectRatio(aspectRatio)
@@ -276,7 +275,7 @@ fun CameraCaptureScreen(
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/rec0rd")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/rec0rd!")
             }
         }
 
@@ -292,7 +291,7 @@ fun CameraCaptureScreen(
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                     val uri = outputFileResults.savedUri
-                    Toast.makeText(context, "Foto tersimpan di Pictures/rec0rd", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Foto tersimpan di Pictures/rec0rd!", Toast.LENGTH_SHORT).show()
                     if (uri != null) onMediaSaved(uri, false)
                 }
 
@@ -321,7 +320,7 @@ fun CameraCaptureScreen(
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/rec0rd")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/rec0rd!")
             }
         }
 
@@ -349,7 +348,7 @@ fun CameraCaptureScreen(
                     activeRecording = null
                     if (!event.hasError()) {
                         val uri = event.outputResults.outputUri
-                        Toast.makeText(context, "Video tersimpan di Movies/rec0rd", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Video tersimpan di Movies/rec0rd!", Toast.LENGTH_SHORT).show()
                         onMediaSaved(uri, true)
                     } else {
                         Toast.makeText(context, "Error rekam video: ${event.error}", Toast.LENGTH_SHORT).show()
@@ -359,76 +358,55 @@ fun CameraCaptureScreen(
         }
     }
 
-    if (!hasPermissions) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(24.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text(
-                text = "Izin Kamera Diperlukan",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "Aktifkan izin kamera dan mikrofon untuk mengambil foto atau merekam video.",
-                style = MaterialTheme.typography.bodyMedium
-            )
-            Spacer(modifier = Modifier.height(16.dp))
-            Button(
-                onClick = {
-                    permissionLauncher.launch(
-                        arrayOf(
-                            Manifest.permission.CAMERA,
-                            Manifest.permission.RECORD_AUDIO
-                        )
-                    )
-                }
-            ) {
-                Text("Berikan Izin")
-            }
-        }
-        return
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Bar atas: Flash, Timer, Grid, dan Custom Settings
+        // Bar atas: Kembali, Flash, Timer/REC, Grid, dan Custom Settings
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(
-                onClick = {
-                    if (subMode == CameraSubMode.PHOTO) {
-                        flashMode = when (flashMode) {
-                            ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_ON
-                            ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_AUTO
-                            else -> ImageCapture.FLASH_MODE_OFF
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    enabled = !isRecordingVideo,
+                    onClick = onClose
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Kembali",
+                        tint = Color.White
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        if (subMode == CameraSubMode.PHOTO) {
+                            flashMode = when (flashMode) {
+                                ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_ON
+                                ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_AUTO
+                                else -> ImageCapture.FLASH_MODE_OFF
+                            }
+                            notifySettingsUpdated()
+                        } else {
+                            torchEnabled = !torchEnabled
+                            cameraInstance?.cameraControl?.enableTorch(torchEnabled)
                         }
-                    } else {
-                        torchEnabled = !torchEnabled
-                        cameraInstance?.cameraControl?.enableTorch(torchEnabled)
                     }
+                ) {
+                    val icon = when {
+                        subMode == CameraSubMode.VIDEO && torchEnabled -> Icons.Default.FlashOn
+                        subMode == CameraSubMode.VIDEO -> Icons.Default.FlashOff
+                        flashMode == ImageCapture.FLASH_MODE_ON -> Icons.Default.FlashOn
+                        flashMode == ImageCapture.FLASH_MODE_AUTO -> Icons.Default.FlashAuto
+                        else -> Icons.Default.FlashOff
+                    }
+                    Icon(icon, contentDescription = "Flash", tint = Color.White)
                 }
-            ) {
-                val icon = when {
-                    subMode == CameraSubMode.VIDEO && torchEnabled -> Icons.Default.FlashOn
-                    subMode == CameraSubMode.VIDEO -> Icons.Default.FlashOff
-                    flashMode == ImageCapture.FLASH_MODE_ON -> Icons.Default.FlashOn
-                    flashMode == ImageCapture.FLASH_MODE_AUTO -> Icons.Default.FlashAuto
-                    else -> Icons.Default.FlashOff
-                }
-                Icon(icon, contentDescription = "Flash", tint = Color.White)
             }
 
             if (subMode == CameraSubMode.PHOTO) {
@@ -442,6 +420,7 @@ fun CameraCaptureScreen(
                             5 -> 10
                             else -> 0
                         }
+                        notifySettingsUpdated()
                     }
                 ) {
                     Row(
@@ -480,7 +459,12 @@ fun CameraCaptureScreen(
             }
 
             Row {
-                IconButton(onClick = { showGrid = !showGrid }) {
+                IconButton(
+                    onClick = {
+                        showGrid = !showGrid
+                        notifySettingsUpdated()
+                    }
+                ) {
                     Icon(
                         imageVector = if (showGrid) Icons.Default.GridOn else Icons.Default.GridOff,
                         contentDescription = "Grid",
@@ -514,7 +498,6 @@ fun CameraCaptureScreen(
                     .aspectRatio(if (useRatio16x9) 9f / 16f else 3f / 4f)
             )
 
-            // Garis bantu 3x3 (Rule of Thirds)
             if (showGrid) {
                 Canvas(
                     modifier = Modifier
@@ -530,7 +513,6 @@ fun CameraCaptureScreen(
                 }
             }
 
-            // Countdown Timer overlay
             if (countdownRemaining > 0) {
                 Text(
                     text = "$countdownRemaining",
@@ -553,7 +535,10 @@ fun CameraCaptureScreen(
                 SegmentedButton(
                     selected = subMode == CameraSubMode.PHOTO,
                     enabled = !isRecordingVideo,
-                    onClick = { subMode = CameraSubMode.PHOTO },
+                    onClick = {
+                        subMode = CameraSubMode.PHOTO
+                        notifySettingsUpdated()
+                    },
                     shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
                     icon = { Icon(Icons.Default.PhotoCamera, contentDescription = null) }
                 ) {
@@ -562,7 +547,10 @@ fun CameraCaptureScreen(
                 SegmentedButton(
                     selected = subMode == CameraSubMode.VIDEO,
                     enabled = !isRecordingVideo,
-                    onClick = { subMode = CameraSubMode.VIDEO },
+                    onClick = {
+                        subMode = CameraSubMode.VIDEO
+                        notifySettingsUpdated()
+                    },
                     shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                     icon = { Icon(Icons.Default.Videocam, contentDescription = null) }
                 ) {
@@ -575,7 +563,6 @@ fun CameraCaptureScreen(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Info resolusi / rasio aktif
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = Color.White.copy(alpha = 0.15f),
@@ -591,7 +578,6 @@ fun CameraCaptureScreen(
                     )
                 }
 
-                // Tombol Shutter utama
                 Box(
                     modifier = Modifier
                         .size(72.dp)
@@ -620,7 +606,6 @@ fun CameraCaptureScreen(
                         }
                 )
 
-                // Tombol Switch Kamera Depan / Belakang
                 IconButton(
                     enabled = !isRecordingVideo,
                     onClick = {
@@ -629,6 +614,7 @@ fun CameraCaptureScreen(
                         } else {
                             CameraSelector.LENS_FACING_BACK
                         }
+                        notifySettingsUpdated()
                     }
                 ) {
                     Icon(
@@ -642,7 +628,6 @@ fun CameraCaptureScreen(
         }
     }
 
-    // Bottom Sheet Custom Settings Kamera
     if (showSettingsSheet) {
         ModalBottomSheet(
             onDismissRequest = { showSettingsSheet = false }
@@ -659,36 +644,42 @@ fun CameraCaptureScreen(
                     fontWeight = FontWeight.Bold
                 )
 
-                // Aspect Ratio
                 Text("Rasio Aspek", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = useRatio16x9,
-                        onClick = { useRatio16x9 = true },
+                        onClick = {
+                            useRatio16x9 = true
+                            notifySettingsUpdated()
+                        },
                         label = { Text("16:9 (Layar Penuh)") }
                     )
                     FilterChip(
                         selected = !useRatio16x9,
-                        onClick = { useRatio16x9 = false },
+                        onClick = {
+                            useRatio16x9 = false
+                            notifySettingsUpdated()
+                        },
                         label = { Text("4:3 (Standar)") }
                     )
                 }
 
-                // Resolusi Video
                 if (subMode == CameraSubMode.VIDEO) {
                     Text("Resolusi Video Kamera", style = MaterialTheme.typography.labelLarge)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         VideoQualityOption.entries.forEach { option ->
                             FilterChip(
                                 selected = selectedQuality == option,
-                                onClick = { selectedQuality = option },
+                                onClick = {
+                                    selectedQuality = option
+                                    notifySettingsUpdated()
+                                },
                                 label = { Text(option.label) }
                             )
                         }
                     }
                 }
 
-                // Zoom Slider
                 if (maxZoom > minZoom) {
                     Text(
                         text = String.format(Locale.US, "Zoom: %.1fx", zoomRatio),
@@ -704,7 +695,6 @@ fun CameraCaptureScreen(
                     )
                 }
 
-                // Exposure (EV) Slider
                 if (maxExposure > minExposure) {
                     Text(
                         text = "Kecerahan (EV): $exposureIndex",

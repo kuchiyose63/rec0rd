@@ -34,6 +34,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.platform.ComposeView
@@ -43,6 +45,10 @@ import com.rec0rd.app.engine.audio.VoiceEffect
 import com.rec0rd.app.overlay.FacecamMode
 import com.rec0rd.app.service.RecordService
 import com.rec0rd.app.ui.OpenSourceLicensesScreen
+import com.rec0rd.app.ui.camera.CameraCaptureScreen
+import com.rec0rd.app.ui.camera.CameraInitialSettings
+import com.rec0rd.app.ui.camera.CameraSubMode
+import com.rec0rd.app.ui.camera.VideoQualityOption
 import com.rec0rd.app.ui.editor.VideoEditorActivity
 import com.rec0rd.app.util.AppChangelog
 import com.rec0rd.app.util.DeviceCapabilities
@@ -50,29 +56,41 @@ import com.rec0rd.app.util.ResolutionOption
 import java.util.Locale
 import java.util.concurrent.Executors
 
-data class RecordedVideoItem(
+data class RecordedMediaItem(
     val uri: Uri,
     val name: String,
+    val isVideo: Boolean,
     val width: Int,
     val height: Int,
     val durationMs: Long,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val dateAddedSec: Long
 )
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var scrollView: ScrollView
     private lateinit var licensesContainer: FrameLayout
+    private lateinit var cameraContainer: FrameLayout
+
+    private lateinit var btnModeScreen: Button
+    private lateinit var btnModeCamera: Button
+    private lateinit var screenRecordSection: LinearLayout
+    private lateinit var cameraModeSection: LinearLayout
+
     private lateinit var btnToggleRecord: Button
     private lateinit var galleryHeader: TextView
     private lateinit var galleryContainer: LinearLayout
     private lateinit var rgFps: RadioGroup
     private lateinit var tvBitrateHint: TextView
 
+    // 0 = Mode Rekam Layar, 1 = Mode Kamera
+    private var activeAppMode = 0
+
+    // Pengaturan Rekam Layar
     private var supportedResolutions: List<ResolutionOption> = emptyList()
     private var selectedResolutionIndex = 0
     private var selectedFps = 30
-
     private var selectedAudioMode: AudioMode = AudioMode.INTERNAL_AND_MIC
     private var selectedVoiceEffect: VoiceEffect = VoiceEffect.NORMAL
     private var selectedFacecamMode: FacecamMode = FacecamMode.OFF
@@ -83,13 +101,25 @@ class MainActivity : ComponentActivity() {
     private var floatingAlpha = 0.85f
     private var floatingShowLabels = true
 
+    // Pengaturan Custom Mode Kamera
+    private var camDefaultSubMode: CameraSubMode = CameraSubMode.PHOTO
+    private var camLensFacing: Int = CameraSelector.LENS_FACING_BACK
+    private var camVideoQuality: VideoQualityOption = VideoQualityOption.FHD_1080
+    private var camUseRatio16x9: Boolean = true
+    private var camTimerSeconds: Int = 0
+    private var camFlashMode: Int = ImageCapture.FLASH_MODE_OFF
+    private var camShowGrid: Boolean = true
+
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("rec0rd_prefs", Context.MODE_PRIVATE) }
     private val accentTint by lazy { ColorStateList.valueOf(Color.parseColor("#00E5FF")) }
 
     private val backCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
-            closeLicensesScreen()
+            when {
+                licensesContainer.visibility == View.VISIBLE -> closeLicensesScreen()
+                cameraContainer.visibility == View.VISIBLE -> closeCameraScreen()
+            }
         }
     }
 
@@ -115,6 +145,17 @@ class MainActivity : ComponentActivity() {
             requestScreenCapture()
         } else {
             Toast.makeText(this, "Izin audio diperlukan untuk merekam suara", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val cameraOnlyPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val cameraGranted = permissions[Manifest.permission.CAMERA] ?: false
+        if (cameraGranted) {
+            launchCameraOverlayView()
+        } else {
+            Toast.makeText(this, "Izin kamera diperlukan untuk membuka mode kamera", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -153,7 +194,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            Toast.makeText(this, "Video berhasil dihapus", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "File berhasil dihapus", Toast.LENGTH_SHORT).show()
             loadRecordingsListAsync()
         }
     }
@@ -215,76 +256,64 @@ class MainActivity : ComponentActivity() {
 
         val maxRes = supportedResolutions.first()
         val subtitle = TextView(this).apply {
-            text = "Layar Maks: ${maxRes.width}×${maxRes.height} • Dual Audio • Facecam"
+            text = "Layar Maks: ${maxRes.width}×${maxRes.height} • Screen Record & Camera"
             textSize = 12.5f
             setTextColor(Color.parseColor("#90A4AE"))
             gravity = Gravity.CENTER
-            setPadding(0, 6, 0, 18)
+            setPadding(0, 6, 0, 16)
         }
 
         layout.addView(titleRow)
         layout.addView(subtitle)
 
-        // --- BARIS TOMBOL AKSI UTAMA (REKAM + PINTASAN GALERI) ---
-        val primaryActionRow = LinearLayout(this).apply {
+        // --- SWITCHER 2 MODE UTAMA (SCREEN RECORD vs CAMERA) ---
+        val modeSwitcherRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            setPadding(8, 8, 8, 8)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1B1E29"))
+                cornerRadius = 24f
+                setStroke(2, Color.parseColor("#2B3142"))
+            }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 12 }
+            ).apply { bottomMargin = 16 }
         }
 
-        btnToggleRecord = Button(this).apply {
-            textSize = 15f
-            isAllCaps = false
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            setPadding(24, 24, 24, 24)
-            minHeight = 0
-            minimumHeight = 0
-            layoutParams = LinearLayout.LayoutParams(
-                0,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                2.2f
-            ).apply { rightMargin = 10 }
-            setOnClickListener {
-                if (RecordService.isRecording) {
-                    stopRecordService()
-                } else {
-                    checkPermissionsAndStart()
-                }
-            }
-        }
-        updateRecordButtonState(RecordService.isRecording)
-
-        val btnJumpGallery = Button(this).apply {
-            text = "📂 Galeri"
+        btnModeScreen = Button(this).apply {
+            text = "🖥️ Rekam Layar"
             textSize = 13.5f
             isAllCaps = false
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            setPadding(18, 24, 18, 24)
+            setPadding(12, 18, 12, 18)
             minHeight = 0
             minimumHeight = 0
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#232530"))
-                cornerRadius = 22f
-                setStroke(2, Color.parseColor("#383C4D"))
-            }
             layoutParams = LinearLayout.LayoutParams(
                 0,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 1f
-            )
-            setOnClickListener {
-                scrollView.smoothScrollTo(0, galleryHeader.top)
-            }
+            ).apply { rightMargin = 4 }
+            setOnClickListener { switchAppMode(0) }
         }
 
-        primaryActionRow.addView(btnToggleRecord)
-        primaryActionRow.addView(btnJumpGallery)
-        layout.addView(primaryActionRow)
+        btnModeCamera = Button(this).apply {
+            text = "📷 Mode Kamera"
+            textSize = 13.5f
+            isAllCaps = false
+            setPadding(12, 18, 12, 18)
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply { leftMargin = 4 }
+            setOnClickListener { switchAppMode(1) }
+        }
+
+        modeSwitcherRow.addView(btnModeScreen)
+        modeSwitcherRow.addView(btnModeCamera)
+        layout.addView(modeSwitcherRow)
 
         // --- BARIS TOMBOL INFO SEJAJAR (CHANGELOG & LISENSI OPEN SOURCE) ---
         val infoButtonsRow = LinearLayout(this).apply {
@@ -293,7 +322,7 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 20 }
+            ).apply { bottomMargin = 18 }
         }
 
         val btnChangelog = createUtilityPillButton("📜 Riwayat Versi") {
@@ -320,7 +349,56 @@ class MainActivity : ComponentActivity() {
         infoButtonsRow.addView(btnLicenses)
         layout.addView(infoButtonsRow)
 
-        // --- 1. PENGATURAN RESOLUSI & FPS ---
+        // =========================================================================
+        // BAGIAN A: MODE 1 - SCREEN RECORD
+        // =========================================================================
+        screenRecordSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val primaryActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 16 }
+        }
+
+        btnToggleRecord = Button(this).apply {
+            textSize = 15f
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(24, 24, 24, 24)
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                2.2f
+            ).apply { rightMargin = 10 }
+            setOnClickListener {
+                if (RecordService.isRecording) {
+                    stopRecordService()
+                } else {
+                    checkPermissionsAndStart()
+                }
+            }
+        }
+        updateRecordButtonState(RecordService.isRecording)
+
+        val btnJumpGalleryScreen = createGalleryShortcutButton()
+
+        primaryActionRow.addView(btnToggleRecord)
+        primaryActionRow.addView(btnJumpGalleryScreen)
+        screenRecordSection.addView(primaryActionRow)
+
+        // 1. PENGATURAN RESOLUSI & FPS
         val videoCard = createCardContainer()
         videoCard.addView(createCardHeader("1. Resolusi & FPS Video"))
 
@@ -367,9 +445,9 @@ class MainActivity : ComponentActivity() {
         videoCard.addView(tvBitrateHint)
         rebuildFpsOptions()
 
-        layout.addView(videoCard)
+        screenRecordSection.addView(videoCard)
 
-        // --- 2. PENGATURAN FACECAM ---
+        // 2. PENGATURAN FACECAM
         val camCard = createCardContainer()
         camCard.addView(createCardHeader("2. Mode Facecam"))
 
@@ -399,9 +477,9 @@ class MainActivity : ComponentActivity() {
             )
         }
         camCard.addView(rgCam)
-        layout.addView(camCard)
+        screenRecordSection.addView(camCard)
 
-        // --- 3. PENGATURAN AUDIO & EFEK SUARA ---
+        // 3. PENGATURAN AUDIO & EFEK SUARA
         val audioCard = createCardContainer()
         audioCard.addView(createCardHeader("3. Sumber Audio & Efek Suara"))
 
@@ -446,9 +524,9 @@ class MainActivity : ComponentActivity() {
             )
         }
         audioCard.addView(rgFx)
-        layout.addView(audioCard)
+        screenRecordSection.addView(audioCard)
 
-        // --- 4. PENGATURAN & PANDUAN FLOATING MENU ---
+        // 4. PENGATURAN & PANDUAN FLOATING MENU
         val menuCard = createCardContainer()
         menuCard.addView(createCardHeader("4. Pengaturan Floating Menu"))
 
@@ -528,7 +606,7 @@ class MainActivity : ComponentActivity() {
                 • 🔄 : Balik kamera depan / belakang
                 • 🔲 : Ubah bingkai Facecam (Kotak / Lingkaran)
                 • ✏️ / 🎨 / 🧹 : Kuas coretan layar, ganti warna & hapus
-                • ⏹ : Stop rekam & simpan video (atau lewat notifikasi)
+                • ⏹ : Stop rekam & simpan video (kembali otomatis ke app)
             """.trimIndent()
             textSize = 11.5f
             setLineSpacing(4f, 1f)
@@ -544,11 +622,262 @@ class MainActivity : ComponentActivity() {
             ).apply { topMargin = 14 }
         }
         menuCard.addView(tvLegend)
-        layout.addView(menuCard)
+        screenRecordSection.addView(menuCard)
 
-        // --- 5. GALERI HASIL REKAMAN ---
+        layout.addView(screenRecordSection)
+
+        // =========================================================================
+        // BAGIAN B: MODE 2 - CAMERA (FOTO & VIDEO + CUSTOM SETTING)
+        // =========================================================================
+        cameraModeSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val cameraActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 16 }
+        }
+
+        val btnOpenCamera = Button(this).apply {
+            text = "📷 Buka Kamera Sekarang"
+            textSize = 15f
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#081318"))
+            setPadding(24, 24, 24, 24)
+            minHeight = 0
+            minimumHeight = 0
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#00E5FF"))
+                cornerRadius = 22f
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                2.2f
+            ).apply { rightMargin = 10 }
+            setOnClickListener { openCameraScreen() }
+        }
+
+        val btnJumpGalleryCam = createGalleryShortcutButton()
+
+        cameraActionRow.addView(btnOpenCamera)
+        cameraActionRow.addView(btnJumpGalleryCam)
+        cameraModeSection.addView(cameraActionRow)
+
+        // 1. MODE AWAL & LENSA KAMERA
+        val camModeCard = createCardContainer()
+        camModeCard.addView(createCardHeader("1. Mode Tangkap & Lensa Kamera"))
+
+        camModeCard.addView(createSubLabel("Mode Awal Saat Kamera Dibuka"))
+        val rgCamSubMode = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        listOf(
+            Pair("📸 Ambil Foto", CameraSubMode.PHOTO),
+            Pair("🎥 Rekam Video", CameraSubMode.VIDEO)
+        ).forEachIndexed { idx, (lbl, mode) ->
+            rgCamSubMode.addView(
+                createStyledRadioButton(
+                    label = lbl,
+                    viewId = 9000 + idx,
+                    checked = (camDefaultSubMode == mode),
+                    equalWeight = true
+                ) {
+                    camDefaultSubMode = mode
+                    savePreferences()
+                }
+            )
+        }
+        camModeCard.addView(rgCamSubMode)
+        camModeCard.addView(createSectionDivider())
+
+        camModeCard.addView(createSubLabel("Lensa Kamera Utama"))
+        val rgCamLens = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        listOf(
+            Pair("🔄 Belakang", CameraSelector.LENS_FACING_BACK),
+            Pair("🤳 Depan (Selfie)", CameraSelector.LENS_FACING_FRONT)
+        ).forEachIndexed { idx, (lbl, facing) ->
+            rgCamLens.addView(
+                createStyledRadioButton(
+                    label = lbl,
+                    viewId = 9100 + idx,
+                    checked = (camLensFacing == facing),
+                    equalWeight = true
+                ) {
+                    camLensFacing = facing
+                    savePreferences()
+                }
+            )
+        }
+        camModeCard.addView(rgCamLens)
+        cameraModeSection.addView(camModeCard)
+
+        // 2. RESOLUSI VIDEO KAMERA & RASIO ASPEK
+        val camQualityCard = createCardContainer()
+        camQualityCard.addView(createCardHeader("2. Resolusi Video & Rasio Aspek"))
+
+        camQualityCard.addView(createSubLabel("Resolusi Rekam Video Kamera"))
+        val rgCamQuality = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        VideoQualityOption.entries.forEachIndexed { idx, opt ->
+            rgCamQuality.addView(
+                createStyledRadioButton(
+                    label = opt.shortLabel,
+                    viewId = 9200 + idx,
+                    checked = (camVideoQuality == opt),
+                    equalWeight = true
+                ) {
+                    camVideoQuality = opt
+                    savePreferences()
+                }
+            )
+        }
+        camQualityCard.addView(rgCamQuality)
+        camQualityCard.addView(createSectionDivider())
+
+        camQualityCard.addView(createSubLabel("Rasio Aspek Bingkai"))
+        val rgCamRatio = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        listOf(
+            Pair("16:9 (Layar Penuh)", true),
+            Pair("4:3 (Standar Foto)", false)
+        ).forEachIndexed { idx, (lbl, is16x9) ->
+            rgCamRatio.addView(
+                createStyledRadioButton(
+                    label = lbl,
+                    viewId = 9300 + idx,
+                    checked = (camUseRatio16x9 == is16x9),
+                    equalWeight = true
+                ) {
+                    camUseRatio16x9 = is16x9
+                    savePreferences()
+                }
+            )
+        }
+        camQualityCard.addView(rgCamRatio)
+        cameraModeSection.addView(camQualityCard)
+
+        // 3. CUSTOM SETTING TAMBAHAN (TIMER, FLASH, GRID)
+        val camExtraCard = createCardContainer()
+        camExtraCard.addView(createCardHeader("3. Timer, Flash & Garis Bantu"))
+
+        camExtraCard.addView(createSubLabel("Timer Jepret Foto"))
+        val rgCamTimer = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        listOf(Pair("Off", 0), Pair("3s", 3), Pair("5s", 5), Pair("10s", 10)).forEachIndexed { idx, (lbl, sec) ->
+            rgCamTimer.addView(
+                createStyledRadioButton(
+                    label = lbl,
+                    viewId = 9400 + idx,
+                    checked = (camTimerSeconds == sec),
+                    equalWeight = true
+                ) {
+                    camTimerSeconds = sec
+                    savePreferences()
+                }
+            )
+        }
+        camExtraCard.addView(rgCamTimer)
+        camExtraCard.addView(createSectionDivider())
+
+        camExtraCard.addView(createSubLabel("Mode Flash Foto"))
+        val rgCamFlash = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        listOf(
+            Pair("Off", ImageCapture.FLASH_MODE_OFF),
+            Pair("On", ImageCapture.FLASH_MODE_ON),
+            Pair("Auto", ImageCapture.FLASH_MODE_AUTO)
+        ).forEachIndexed { idx, (lbl, mode) ->
+            rgCamFlash.addView(
+                createStyledRadioButton(
+                    label = lbl,
+                    viewId = 9500 + idx,
+                    checked = (camFlashMode == mode),
+                    equalWeight = true
+                ) {
+                    camFlashMode = mode
+                    savePreferences()
+                }
+            )
+        }
+        camExtraCard.addView(rgCamFlash)
+        camExtraCard.addView(createSectionDivider())
+
+        camExtraCard.addView(
+            createStyledCheckBox(
+                label = "Tampilkan Garis Bantu Grid (3×3)",
+                checked = camShowGrid
+            ) { checked ->
+                camShowGrid = checked
+                savePreferences()
+            }
+        )
+
+        val camTip = TextView(this).apply {
+            text = "Di layar kamera tersedia slider Zoom, Exposure (EV), dan tombol ganti Foto/Video secara langsung. Hasil foto masuk ke Pictures/rec0rd! dan video ke Movies/rec0rd!."
+            textSize = 11.5f
+            setLineSpacing(4f, 1f)
+            setTextColor(Color.parseColor("#CFD8DC"))
+            setPadding(18, 14, 18, 14)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#23242E"))
+                cornerRadius = 16f
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 8 }
+        }
+        camExtraCard.addView(camTip)
+        cameraModeSection.addView(camExtraCard)
+
+        layout.addView(cameraModeSection)
+
+        // =========================================================================
+        // GALERI HASIL REKAMAN & FOTO (UNTUK KEDUA MODE)
+        // =========================================================================
         galleryHeader = TextView(this).apply {
-            text = "Hasil Rekaman (Movies/rec0rd!)"
+            text = "Hasil Rekaman & Foto (rec0rd!)"
             textSize = 16.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#00E5FF"))
@@ -577,6 +906,7 @@ class MainActivity : ComponentActivity() {
             )
         )
 
+        // Overlay Container: Open Source Licenses (assets/open_source_licenses.html)
         licensesContainer = FrameLayout(this).apply {
             visibility = View.GONE
             setBackgroundColor(Color.parseColor("#121212"))
@@ -589,7 +919,174 @@ class MainActivity : ComponentActivity() {
             )
         )
 
+        // Overlay Container: Fullscreen Live Camera Mode
+        cameraContainer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.BLACK)
+        }
+        rootContainer.addView(
+            cameraContainer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
         setContentView(rootContainer)
+        switchAppMode(activeAppMode)
+        handleReturnFromStopIntent(intent)
+        loadRecordingsListAsync()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleReturnFromStopIntent(intent)
+        updateRecordButtonState(RecordService.isRecording)
+        loadRecordingsListAsync()
+    }
+
+    private fun handleReturnFromStopIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(RecordService.EXTRA_FROM_STOP_RECORD, false) == true) {
+            intent.removeExtra(RecordService.EXTRA_FROM_STOP_RECORD)
+            updateRecordButtonState(false)
+            Toast.makeText(this, "Rekaman selesai & tersimpan di Movies/rec0rd!", Toast.LENGTH_LONG).show()
+            galleryContainer.postDelayed({ loadRecordingsListAsync() }, 600)
+        }
+    }
+
+    private fun switchAppMode(mode: Int) {
+        activeAppMode = mode
+        savePreferences()
+
+        if (mode == 0) {
+            screenRecordSection.visibility = View.VISIBLE
+            cameraModeSection.visibility = View.GONE
+
+            btnModeScreen.setTypeface(null, Typeface.BOLD)
+            btnModeScreen.setTextColor(Color.parseColor("#00E5FF"))
+            btnModeScreen.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#152C34"))
+                cornerRadius = 18f
+                setStroke(2, Color.parseColor("#00E5FF"))
+            }
+
+            btnModeCamera.setTypeface(null, Typeface.NORMAL)
+            btnModeCamera.setTextColor(Color.parseColor("#90A4AE"))
+            btnModeCamera.background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = 18f
+            }
+        } else {
+            screenRecordSection.visibility = View.GONE
+            cameraModeSection.visibility = View.VISIBLE
+
+            btnModeCamera.setTypeface(null, Typeface.BOLD)
+            btnModeCamera.setTextColor(Color.parseColor("#00E5FF"))
+            btnModeCamera.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#152C34"))
+                cornerRadius = 18f
+                setStroke(2, Color.parseColor("#00E5FF"))
+            }
+
+            btnModeScreen.setTypeface(null, Typeface.NORMAL)
+            btnModeScreen.setTextColor(Color.parseColor("#90A4AE"))
+            btnModeScreen.background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = 18f
+            }
+        }
+    }
+
+    private fun createGalleryShortcutButton(): Button {
+        return Button(this).apply {
+            text = "📂 Galeri"
+            textSize = 13.5f
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(18, 24, 18, 24)
+            minHeight = 0
+            minimumHeight = 0
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#232530"))
+                cornerRadius = 22f
+                setStroke(2, Color.parseColor("#383C4D"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+            setOnClickListener {
+                scrollView.smoothScrollTo(0, galleryHeader.top)
+            }
+        }
+    }
+
+    private fun openCameraScreen() {
+        val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasCam) {
+            cameraOnlyPermissionLauncher.launch(
+                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+            )
+            return
+        }
+        launchCameraOverlayView()
+    }
+
+    private fun launchCameraOverlayView() {
+        cameraContainer.removeAllViews()
+        val initialSettings = CameraInitialSettings(
+            subMode = camDefaultSubMode,
+            lensFacing = camLensFacing,
+            videoQuality = camVideoQuality,
+            useRatio16x9 = camUseRatio16x9,
+            timerSeconds = camTimerSeconds,
+            flashMode = camFlashMode,
+            showGrid = camShowGrid
+        )
+        val composeView = ComposeView(this).apply {
+            setContent {
+                MaterialTheme(colorScheme = darkColorScheme()) {
+                    CameraCaptureScreen(
+                        initialSettings = initialSettings,
+                        onSettingsChanged = { updated ->
+                            camDefaultSubMode = updated.subMode
+                            camLensFacing = updated.lensFacing
+                            camVideoQuality = updated.videoQuality
+                            camUseRatio16x9 = updated.useRatio16x9
+                            camTimerSeconds = updated.timerSeconds
+                            camFlashMode = updated.flashMode
+                            camShowGrid = updated.showGrid
+                            savePreferences()
+                        },
+                        onMediaSaved = { _, _ ->
+                            loadRecordingsListAsync()
+                        },
+                        onClose = {
+                            closeCameraScreen()
+                        }
+                    )
+                }
+            }
+        }
+        cameraContainer.addView(
+            composeView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        cameraContainer.visibility = View.VISIBLE
+        backCallback.isEnabled = true
+    }
+
+    private fun closeCameraScreen() {
+        cameraContainer.visibility = View.GONE
+        cameraContainer.removeAllViews()
+        backCallback.isEnabled = (licensesContainer.visibility == View.VISIBLE)
         loadRecordingsListAsync()
     }
 
@@ -618,7 +1115,7 @@ class MainActivity : ComponentActivity() {
 
     private fun closeLicensesScreen() {
         licensesContainer.visibility = View.GONE
-        backCallback.isEnabled = false
+        backCallback.isEnabled = (cameraContainer.visibility == View.VISIBLE)
     }
 
     private fun updateRecordButtonState(recording: Boolean) {
@@ -759,6 +1256,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadSavedPreferences() {
+        activeAppMode = prefs.getInt("active_app_mode", 0).coerceIn(0, 1)
+
         selectedResolutionIndex = prefs.getInt("res_idx", 0).coerceIn(0, supportedResolutions.lastIndex)
         selectedFps = prefs.getInt("fps", 30)
         selectedAudioMode = runCatching {
@@ -775,10 +1274,23 @@ class MainActivity : ComponentActivity() {
         floatingSizeDp = prefs.getInt("floating_size", 40)
         floatingAlpha = prefs.getFloat("floating_alpha", 0.85f)
         floatingShowLabels = prefs.getBoolean("floating_labels", true)
+
+        camDefaultSubMode = runCatching {
+            CameraSubMode.valueOf(prefs.getString("cam_sub_mode", CameraSubMode.PHOTO.name)!!)
+        }.getOrDefault(CameraSubMode.PHOTO)
+        camLensFacing = prefs.getInt("cam_lens_facing", CameraSelector.LENS_FACING_BACK)
+        camVideoQuality = runCatching {
+            VideoQualityOption.valueOf(prefs.getString("cam_video_quality", VideoQualityOption.FHD_1080.name)!!)
+        }.getOrDefault(VideoQualityOption.FHD_1080)
+        camUseRatio16x9 = prefs.getBoolean("cam_ratio_16x9", true)
+        camTimerSeconds = prefs.getInt("cam_timer_sec", 0)
+        camFlashMode = prefs.getInt("cam_flash_mode", ImageCapture.FLASH_MODE_OFF)
+        camShowGrid = prefs.getBoolean("cam_show_grid", true)
     }
 
     private fun savePreferences() {
         prefs.edit()
+            .putInt("active_app_mode", activeAppMode)
             .putInt("res_idx", selectedResolutionIndex)
             .putInt("fps", selectedFps)
             .putString("audio_mode", selectedAudioMode.name)
@@ -788,28 +1300,37 @@ class MainActivity : ComponentActivity() {
             .putInt("floating_size", floatingSizeDp)
             .putFloat("floating_alpha", floatingAlpha)
             .putBoolean("floating_labels", floatingShowLabels)
+            .putString("cam_sub_mode", camDefaultSubMode.name)
+            .putInt("cam_lens_facing", camLensFacing)
+            .putString("cam_video_quality", camVideoQuality.name)
+            .putBoolean("cam_ratio_16x9", camUseRatio16x9)
+            .putInt("cam_timer_sec", camTimerSeconds)
+            .putInt("cam_flash_mode", camFlashMode)
+            .putBoolean("cam_show_grid", camShowGrid)
             .apply()
     }
 
     private fun loadRecordingsListAsync() {
         bgExecutor.execute {
-            val items = mutableListOf<RecordedVideoItem>()
-            val projection = arrayOf(
+            val items = mutableListOf<RecordedMediaItem>()
+            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf("%rec0rd!%")
+            val sortOrder = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+
+            // 1. Ambil Video (Rekam Layar & Video Kamera)
+            val videoProjection = arrayOf(
                 MediaStore.Video.Media._ID,
                 MediaStore.Video.Media.DISPLAY_NAME,
                 MediaStore.Video.Media.WIDTH,
                 MediaStore.Video.Media.HEIGHT,
                 MediaStore.Video.Media.DURATION,
-                MediaStore.Video.Media.SIZE
+                MediaStore.Video.Media.SIZE,
+                MediaStore.Video.Media.DATE_ADDED
             )
-            val selection = "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
-            val selectionArgs = arrayOf("%rec0rd!%")
-            val sortOrder = "${MediaStore.Video.Media.DATE_ADDED} DESC"
-
             try {
                 contentResolver.query(
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                    projection,
+                    videoProjection,
                     selection,
                     selectionArgs,
                     sortOrder
@@ -820,6 +1341,7 @@ class MainActivity : ComponentActivity() {
                     val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
                     val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
                     val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
+                    val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
 
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idCol)
@@ -828,6 +1350,7 @@ class MainActivity : ComponentActivity() {
                         var vidH = cursor.getInt(heightCol)
                         var durMs = cursor.getLong(durCol)
                         val sizeBytes = cursor.getLong(sizeCol)
+                        val dateSec = cursor.getLong(dateCol)
                         val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
 
                         if (vidW <= 0 || vidH <= 0 || durMs <= 0L) {
@@ -847,23 +1370,84 @@ class MainActivity : ComponentActivity() {
                             } catch (_: Exception) {}
                         }
 
-                        items.add(RecordedVideoItem(uri, name, vidW, vidH, durMs, sizeBytes))
+                        items.add(
+                            RecordedMediaItem(
+                                uri = uri,
+                                name = name,
+                                isVideo = true,
+                                width = vidW,
+                                height = vidH,
+                                durationMs = durMs,
+                                sizeBytes = sizeBytes,
+                                dateAddedSec = dateSec
+                            )
+                        )
                     }
                 }
             } catch (_: Exception) {}
 
+            // 2. Ambil Foto dari Mode Kamera (Pictures/rec0rd!)
+            val imageProjection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.WIDTH,
+                MediaStore.Images.Media.HEIGHT,
+                MediaStore.Images.Media.SIZE,
+                MediaStore.Images.Media.DATE_ADDED
+            )
+            try {
+                contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    imageProjection,
+                    selection,
+                    selectionArgs,
+                    sortOrder
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                    val widthCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
+                    val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+                    val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+                    val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idCol)
+                        val name = cursor.getString(nameCol) ?: "photo.jpg"
+                        val imgW = cursor.getInt(widthCol)
+                        val imgH = cursor.getInt(heightCol)
+                        val sizeBytes = cursor.getLong(sizeCol)
+                        val dateSec = cursor.getLong(dateCol)
+                        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+
+                        items.add(
+                            RecordedMediaItem(
+                                uri = uri,
+                                name = name,
+                                isVideo = false,
+                                width = imgW,
+                                height = imgH,
+                                durationMs = 0L,
+                                sizeBytes = sizeBytes,
+                                dateAddedSec = dateSec
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {}
+
+            val sortedItems = items.sortedByDescending { it.dateAddedSec }
             runOnUiThread {
-                renderRecordingsList(items)
+                renderRecordingsList(sortedItems)
             }
         }
     }
 
-    private fun renderRecordingsList(items: List<RecordedVideoItem>) {
+    private fun renderRecordingsList(items: List<RecordedMediaItem>) {
         galleryContainer.removeAllViews()
 
         if (items.isEmpty()) {
             galleryContainer.addView(TextView(this).apply {
-                text = "Belum ada video rekaman di folder Movies/rec0rd!"
+                text = "Belum ada video rekaman atau foto di folder rec0rd!"
                 textSize = 13f
                 setTextColor(Color.GRAY)
                 gravity = Gravity.CENTER
@@ -891,20 +1475,26 @@ class MainActivity : ComponentActivity() {
                 ).apply { bottomMargin = 14 }
             }
 
+            val iconPrefix = if (item.isVideo) "🎬" else "🖼️"
             val tvName = TextView(this).apply {
-                text = "🎬 ${item.name}"
+                text = "$iconPrefix ${item.name}"
                 textSize = 14f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
             }
 
-            val totalSec = item.durationMs / 1000
-            val durStr = String.format(Locale.getDefault(), "%02d:%02d", totalSec / 60, totalSec % 60)
             val sizeMb = String.format(Locale.getDefault(), "%.1f MB", item.sizeBytes / (1024.0 * 1024.0))
             val resStr = if (item.width > 0 && item.height > 0) "${item.width}×${item.height}" else "Resolusi -"
+            val metaText = if (item.isVideo) {
+                val totalSec = item.durationMs / 1000
+                val durStr = String.format(Locale.getDefault(), "%02d:%02d", totalSec / 60, totalSec % 60)
+                "$resStr • Durasi $durStr • $sizeMb"
+            } else {
+                "Foto Kamera • $resStr • $sizeMb"
+            }
 
             val tvMeta = TextView(this).apply {
-                text = "$resStr • Durasi $durStr • $sizeMb"
+                text = metaText
                 textSize = 12.5f
                 setTextColor(Color.parseColor("#80CBC4"))
                 setPadding(0, 6, 0, 14)
@@ -918,27 +1508,36 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            val btnEdit = createGalleryActionButton("▶️ Edit", "#2E7D32", marginEnd = 8) {
-                val editIntent = Intent(this, VideoEditorActivity::class.java).apply {
-                    putExtra("VIDEO_URI", item.uri.toString())
+            val primaryBtnLabel = if (item.isVideo) "▶️ Edit" else "👁️ Lihat"
+            val btnPrimary = createGalleryActionButton(primaryBtnLabel, "#2E7D32", marginEnd = 8) {
+                if (item.isVideo) {
+                    val editIntent = Intent(this, VideoEditorActivity::class.java).apply {
+                        putExtra("VIDEO_URI", item.uri.toString())
+                    }
+                    startActivity(editIntent)
+                } else {
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(item.uri, "image/jpeg")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(viewIntent, "Buka Foto"))
                 }
-                startActivity(editIntent)
             }
 
             val btnShare = createGalleryActionButton("📤 Bagikan", "#1565C0", marginStart = 4, marginEnd = 4) {
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "video/mp4"
+                    type = if (item.isVideo) "video/mp4" else "image/jpeg"
                     putExtra(Intent.EXTRA_STREAM, item.uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                startActivity(Intent.createChooser(shareIntent, "Bagikan Video"))
+                startActivity(Intent.createChooser(shareIntent, if (item.isVideo) "Bagikan Video" else "Bagikan Foto"))
             }
 
             val btnDelete = createGalleryActionButton("🗑️ Hapus", "#C62828", marginStart = 8) {
-                confirmAndDeleteVideo(item)
+                confirmAndDeleteMedia(item)
             }
 
-            actionRow.addView(btnEdit)
+            actionRow.addView(btnPrimary)
             actionRow.addView(btnShare)
             actionRow.addView(btnDelete)
 
@@ -981,22 +1580,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun confirmAndDeleteVideo(item: RecordedVideoItem) {
+    private fun confirmAndDeleteMedia(item: RecordedMediaItem) {
         AlertDialog.Builder(this)
-            .setTitle("Hapus Rekaman?")
-            .setMessage("Video \"${item.name}\" akan dihapus permanen dari penyimpanan.")
+            .setTitle(if (item.isVideo) "Hapus Rekaman?" else "Hapus Foto?")
+            .setMessage("File \"${item.name}\" akan dihapus permanen dari penyimpanan.")
             .setPositiveButton("Hapus") { _, _ ->
-                deleteVideoUri(item.uri)
+                deleteMediaUri(item.uri)
             }
             .setNegativeButton("Batal", null)
             .show()
     }
 
-    private fun deleteVideoUri(uri: Uri) {
+    private fun deleteMediaUri(uri: Uri) {
         try {
             val rows = contentResolver.delete(uri, null, null)
             if (rows > 0) {
-                Toast.makeText(this, "Video dihapus", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "File dihapus", Toast.LENGTH_SHORT).show()
                 loadRecordingsListAsync()
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val pendingIntent = MediaStore.createDeleteRequest(contentResolver, listOf(uri))
